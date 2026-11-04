@@ -7,7 +7,7 @@ const DEFAULT_SECRET = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f251
 const DEFAULT_TUNNEL_URLS = Object.freeze([
   "https://sdk.live98.ir/__current/location",
 ]);
-const DEFAULT_ORIGIN_URL = "https://ws.l73.ir/ws";
+const DEFAULT_ORIGIN_URL = "https://yixwb08dtvavfgwsba60.pages.dev/vl/S06WIVpRgUD2e91Ejm39";
 
 const OPEN = 1, DATA = 2, CLOSE = 3, PING = 4, PONG = 5, READY = 7;
 const MAX_PAYLOAD = 2 * 1024 * 1024;
