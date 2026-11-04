@@ -1,4 +1,4 @@
-// Protocol v3: ONE fixed Durable Object; authenticated user routes ride in OPEN frames.
+// Perotocol v3: ONE fixed Durable Object; authenticated user routes ride in OPEN frames.
 // Outgoing WebSockets cannot hibernate. This deliberately does NOT claim that
 // batching or setWebSocketAutoResponse can eliminate duration billing.
 // Drop-in defaults: no new environment variables are required.
