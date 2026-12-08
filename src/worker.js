@@ -9,7 +9,7 @@ const DEFAULT_TUNNEL_URL =
   "https://sdk.live98.ir/__current/location";
 
 const DEFAULT_ORIGIN_URL =
-  "https://cig.l73.ir/Telegram=@AmyraxVPN";
+  "https://cgi.l73.ir/Telegram=@AmyraxVPN";
 
 const OPEN = 1;
 const DATA = 2;
