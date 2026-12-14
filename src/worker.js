@@ -1,4 +1,4 @@
-// Protocol v2: one fixed Durable Object.  (Worker revision 3)
+// Protocol v2: one fixed Durable Object.  (Worker revision 4)
 // - No warm pool (stale idle sockets caused failures)
 // - Hedged origin dial: one 10 s budget, a 2nd parallel attempt after 3 s
 // - Heartbeat + dead-tunnel detection, jittered reconnect with backoff
@@ -19,6 +19,7 @@ const READY = 7;
 
 // Limit protection (unchanged from your original)
 const MAX_PAYLOAD = 2 * 1024 * 1024;
+const FORWARD_CHUNK_BYTES = 32 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
 const MAX_STREAMS = 128;
 const RECONNECT_MAX_MS = 60000;
@@ -239,7 +240,7 @@ export class TunnelDO {
     if (path === "/health") {
       return Response.json(
         {
-          version: "2r3",
+          version: "2r4",
           tunnel: this.ws?.readyState === 1 ? "connected" : "disconnected",
           tunnelAgeSeconds: this.ws
             ? Math.floor((Date.now() - this.connectedAt) / 1000)
@@ -677,7 +678,14 @@ export class TunnelDO {
         return;
       }
 
-      this.send(DATA, id, bytes);
+      // Split large origin messages into small protocol frames. This keeps a
+      // single download from monopolizing the shared tunnel writer and makes
+      // scheduling between concurrent streams more responsive.
+      for (let offset = 0; offset < bytes.byteLength; offset += FORWARD_CHUNK_BYTES) {
+        if (this.streams.get(id) !== stream || this.ws !== tunnel) return;
+        const end = Math.min(offset + FORWARD_CHUNK_BYTES, bytes.byteLength);
+        if (!this.send(DATA, id, bytes.subarray(offset, end))) return;
+      }
     });
 
     const end = () => {
