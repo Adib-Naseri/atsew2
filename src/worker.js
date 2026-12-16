@@ -1,8 +1,27 @@
-// Protocol v2: one fixed Durable Object.  (Worker revision 4)
-// - No warm pool (stale idle sockets caused failures)
-// - Hedged origin dial: one 10 s budget, a 2nd parallel attempt after 3 s
-// - Heartbeat + dead-tunnel detection, jittered reconnect with backoff
-// - /health also accepts ?key=<secret> so it works from a browser
+// Protocol v2 frames, tunnel handshake v4.  (Worker revision 5)
+//
+// Revision 5 - large downloads ("unexpected end of stream"):
+//  - A stream is never closed just because its backlog got big. Past the
+//    backlog caps the data is simply sent on (like the original relay did),
+//    and the Go relay now buffers it on disk instead of killing the stream.
+//  - Origin mode "socket"/"auto" (opt-in, see ORIGIN_MODE): the Worker talks
+//    to the origin over a raw TCP/TLS socket and speaks the WebSocket protocol
+//    itself. Unlike a fetch() WebSocket, a socket can be *paused*, so the
+//    Worker stops reading from the origin when the user cannot keep up. That is
+//    real end-to-end backpressure: the origin slows down, nothing piles up.
+//    Workers' connect() cannot reach Cloudflare-proxied hosts; in "auto" mode
+//    it quietly falls back to fetch() when that (or anything else) fails.
+//  - The old "slow tunnel" checks that dropped the whole tunnel when
+//    bufferedAmount was large are gone (they could kill every stream during a
+//    big download); bufferedAmount is only recorded for /health.
+//
+// Variables (all optional):
+//   TUNNELS              parallel tunnels, 1-6 (default 3)
+//   ORIGIN_MODE          fetch (default) | auto | socket
+//   ORIGIN_CONNECT_HOST  TCP address to connect to in socket mode (default: the
+//                        host of ORIGIN_URL); TLS still uses ORIGIN_URL's host
+//
+// Needs the revision 5 Go relay (handshake v4).
 
 const DEFAULT_SECRET =
   "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49";
@@ -15,28 +34,48 @@ const DATA = 2;
 const CLOSE = 3;
 const PING = 4;
 const PONG = 5;
+const WINDOW = 6; // Go -> Worker: "you may send N more bytes of stream <id>"
+const FLAG_BACKPRESSURE = 1; // this stream really stops reading the origin when out of credit
+const FLAGS = 8; // Worker -> Go: per-stream flags
 const READY = 7;
 
-// Limit protection (unchanged from your original)
+// Limit protection
 const MAX_PAYLOAD = 2 * 1024 * 1024;
-const FORWARD_CHUNK_BYTES = 32 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
-const MAX_STREAMS = 128;
+const MAX_STREAMS = 192; // across all tunnels (was 128; keep Go in sync)
 const RECONNECT_MAX_MS = 60000;
 
-// Reconnect
+// Per-stream flow control (download direction, origin -> user).
+// A stream may have INITIAL_WINDOW bytes (more once Go has granted extra) in
+// flight toward Go; the rest waits in the stream's own queue here. Go returns
+// credit with WINDOW frames, so one big download cannot fill the shared tunnel
+// and delay small requests. Past the backlog caps below the data is sent on
+// anyway instead of closing the stream.
+const INITIAL_WINDOW = 512 * 1024;
+const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
+const MAX_TOTAL_BACKLOG = 64 * 1024 * 1024;
+
+// Tunnels. Override with the TUNNELS variable (1-6).
+const TUNNEL_VERSION = "4";
+const DEFAULT_TUNNELS = 3;
+const MAX_TUNNELS = 6;
+
+// Reconnect (per tunnel)
 const RECONNECT_MIN_MS = 1000;
 const STABLE_MS = 30000; // backoff only resets after this much uptime
 const TUNNEL_DIAL_TIMEOUT_MS = 10000;
 
-// Origin dialing (same 10 s total budget as the original)
+// Origin dialing: one 10 s budget, extra parallel attempts at these times.
 const ORIGIN_DIAL_TIMEOUT_MS = 10000;
-const ORIGIN_HEDGE_MS = 3000; // start a 2nd attempt if the 1st is this slow
-const ORIGIN_DIAL_ATTEMPTS = 2;
+const ORIGIN_HEDGE_AT_MS = [700, 1800];
+const ORIGIN_DIAL_ATTEMPTS = 1 + ORIGIN_HEDGE_AT_MS.length;
 
 // Heartbeat (set HEARTBEAT_MS = 0 to disable)
 const HEARTBEAT_MS = 25000;
 const DEAD_AFTER_MS = 80000;
+
+const HIST_BOUNDS = [250, 500, 1000, 2000, 4000, 8000];
+const HIST_LABELS = ["<250ms", "<500ms", "<1s", "<2s", "<4s", "<8s", ">=8s"];
 
 export function encodeFrame(type, id, payload = new Uint8Array(0)) {
   const bytes = new Uint8Array(9 + payload.byteLength);
@@ -82,6 +121,9 @@ export function decodeFrame(data) {
     case READY:
       if (length !== 0 || id === 0) return null;
       break;
+    case WINDOW:
+      if (length !== 4 || id === 0) return null;
+      break;
     case PING:
     case PONG:
       if (length !== 0 || id !== 0) return null;
@@ -119,6 +161,572 @@ async function discard(response) {
   } catch {
     // Nothing to release.
   }
+}
+
+// ------------------------------------------------------------ origin adapters
+//
+// The DO talks to an origin through one small interface:
+//   start()  begin delivering messages        send(bytes)   upstream data
+//   close()  close it                         discard()     drop an unused one
+//   pause() / resume()                        onMessage / onClose callbacks
+//   supportsBackpressure                      true: pause() really stops the origin
+//
+// FetchOrigin wraps a fetch() WebSocket (no backpressure possible).
+// RawOrigin is a WebSocket client written on top of a raw TCP/TLS socket.
+
+class FetchOrigin {
+  constructor(ws) {
+    this.ws = ws;
+    this.kind = "fetch";
+    this.supportsBackpressure = false;
+    this.onMessage = null;
+    this.onClose = null;
+
+    ws.addEventListener("message", (event) => {
+      if (this.onMessage) this.onMessage(event.data);
+    });
+
+    const end = () => {
+      if (this.onClose) this.onClose();
+    };
+
+    ws.addEventListener("close", end);
+    ws.addEventListener("error", end);
+  }
+
+  get readyState() {
+    return this.ws.readyState;
+  }
+
+  start() {
+    this.ws.accept();
+  }
+
+  send(bytes) {
+    this.ws.send(bytes);
+  }
+
+  pause() {}
+  resume() {}
+
+  close() {
+    closeSocket(this.ws);
+  }
+
+  discard() {
+    closeUnaccepted(this.ws);
+  }
+}
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function concatBytes(parts, total) {
+  const out = new Uint8Array(total);
+  let at = 0;
+
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.byteLength;
+  }
+
+  return out;
+}
+
+// Incremental WebSocket frame parser (RFC 6455). Feed it socket chunks with
+// push(); next() returns complete messages {opcode, payload} or null.
+export class FrameParser {
+  constructor(maxMessage = MAX_PAYLOAD) {
+    this.max = maxMessage;
+    this.chunks = [];
+    this.head = 0; // read offset inside chunks[0]
+    this.avail = 0;
+    this.frag = null; // message being reassembled from fragments
+  }
+
+  push(chunk) {
+    if (chunk && chunk.byteLength) {
+      this.chunks.push(chunk);
+      this.avail += chunk.byteLength;
+    }
+  }
+
+  peek(i) {
+    let index = 0;
+    let offset = this.head + i;
+
+    while (offset >= this.chunks[index].byteLength) {
+      offset -= this.chunks[index].byteLength;
+      index++;
+    }
+
+    return this.chunks[index][offset];
+  }
+
+  take(n) {
+    if (n === 0) return new Uint8Array(0);
+
+    const first = this.chunks[0];
+
+    // Whole range inside one chunk: no copy.
+    if (first.byteLength - this.head >= n) {
+      const out = first.subarray(this.head, this.head + n);
+
+      this.head += n;
+      this.avail -= n;
+
+      if (this.head === first.byteLength) {
+        this.chunks.shift();
+        this.head = 0;
+      }
+
+      return out;
+    }
+
+    const out = new Uint8Array(n);
+    let filled = 0;
+
+    while (filled < n) {
+      const chunk = this.chunks[0];
+      const count = Math.min(chunk.byteLength - this.head, n - filled);
+
+      out.set(chunk.subarray(this.head, this.head + count), filled);
+      filled += count;
+      this.head += count;
+
+      if (this.head === chunk.byteLength) {
+        this.chunks.shift();
+        this.head = 0;
+      }
+    }
+
+    this.avail -= n;
+    return out;
+  }
+
+  next() {
+    for (;;) {
+      if (this.avail < 2) return null;
+
+      const b0 = this.peek(0);
+      const b1 = this.peek(1);
+
+      if (b0 & 0x70) throw new Error("websocket: reserved bits set");
+
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+
+      let length = b1 & 0x7f;
+      let header = 2;
+
+      if (length === 126) {
+        if (this.avail < 4) return null;
+        length = (this.peek(2) << 8) | this.peek(3);
+        header = 4;
+      } else if (length === 127) {
+        if (this.avail < 10) return null;
+
+        const high =
+          ((this.peek(2) << 24) |
+            (this.peek(3) << 16) |
+            (this.peek(4) << 8) |
+            this.peek(5)) >>>
+          0;
+
+        if (high !== 0) throw new Error("websocket: frame too large");
+
+        length =
+          this.peek(6) * 0x1000000 +
+          ((this.peek(7) << 16) | (this.peek(8) << 8) | this.peek(9));
+        header = 10;
+      }
+
+      if (length > this.max) throw new Error("websocket: frame too large");
+
+      if (masked) header += 4;
+
+      if (this.avail < header + length) return null;
+
+      const head = this.take(header);
+      const payload = this.take(length);
+
+      if (masked) {
+        const mask = head.subarray(header - 4, header);
+        for (let i = 0; i < length; i++) payload[i] ^= mask[i & 3];
+      }
+
+      if (opcode >= 8) {
+        if (!fin || length > 125) throw new Error("websocket: bad control frame");
+        return { opcode, payload };
+      }
+
+      if (opcode === 0) {
+        if (!this.frag) throw new Error("websocket: unexpected continuation");
+
+        this.frag.parts.push(payload);
+        this.frag.bytes += length;
+
+        if (this.frag.bytes > this.max) {
+          throw new Error("websocket: message too large");
+        }
+
+        if (fin) {
+          const message = {
+            opcode: this.frag.opcode,
+            payload: concatBytes(this.frag.parts, this.frag.bytes),
+          };
+
+          this.frag = null;
+          return message;
+        }
+
+        continue;
+      }
+
+      if (opcode !== 1 && opcode !== 2) throw new Error("websocket: bad opcode");
+
+      if (this.frag) throw new Error("websocket: data frame inside a fragmented message");
+
+      if (fin) return { opcode, payload };
+
+      this.frag = { opcode, parts: [payload], bytes: length };
+    }
+  }
+}
+
+// Client frames must be masked.
+export function buildFrame(opcode, payload) {
+  const n = payload.byteLength;
+  const extra = n < 126 ? 0 : n < 65536 ? 2 : 8;
+  const out = new Uint8Array(2 + extra + 4 + n);
+
+  out[0] = 0x80 | opcode;
+
+  let at = 1;
+
+  if (n < 126) {
+    out[at++] = 0x80 | n;
+  } else if (n < 65536) {
+    out[at++] = 0x80 | 126;
+    out[at++] = n >>> 8;
+    out[at++] = n & 255;
+  } else {
+    out[at++] = 0x80 | 127;
+    at += 4; // upper 32 bits of the length stay 0
+    out[at++] = (n >>> 24) & 255;
+    out[at++] = (n >>> 16) & 255;
+    out[at++] = (n >>> 8) & 255;
+    out[at++] = n & 255;
+  }
+
+  const mask = crypto.getRandomValues(new Uint8Array(4));
+  out.set(mask, at);
+  at += 4;
+
+  for (let i = 0; i < n; i++) out[at + i] = payload[i] ^ mask[i & 3];
+
+  return out;
+}
+
+class RawOrigin {
+  constructor({ socket, secure, reader, writer, leftover }) {
+    this.kind = "socket";
+    this.supportsBackpressure = true;
+    this.socket = socket;
+    this.secure = secure;
+    this.reader = reader;
+    this.writer = writer;
+    this.parser = new FrameParser();
+    this.onMessage = null;
+    this.onClose = null;
+
+    this.readyState = 1;
+    this.closed = false;
+    this.started = false;
+    this.paused = false;
+    this.resumeWaiter = null;
+    this.writeChain = Promise.resolve();
+
+    if (leftover && leftover.byteLength) this.parser.push(leftover);
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.readLoop();
+  }
+
+  // Stop pulling data from the socket. The kernel's receive window fills, the
+  // origin's TCP send blocks, and the origin stops reading its destination.
+  pause() {
+    this.paused = true;
+  }
+
+  resume() {
+    if (!this.paused) return;
+
+    this.paused = false;
+
+    if (this.resumeWaiter) {
+      const wake = this.resumeWaiter;
+      this.resumeWaiter = null;
+      wake();
+    }
+  }
+
+  async readLoop() {
+    try {
+      if (!this.deliver()) return;
+
+      while (!this.closed) {
+        while (this.paused && !this.closed) {
+          await new Promise((resolve) => {
+            this.resumeWaiter = resolve;
+          });
+        }
+
+        if (this.closed) break;
+
+        const { value, done } = await this.reader.read();
+
+        if (done) break;
+
+        this.parser.push(value);
+
+        if (!this.deliver()) return;
+      }
+    } catch {
+      // Protocol error or socket failure: handled by terminate() below.
+    } finally {
+      this.terminate();
+    }
+  }
+
+  // Hands complete messages to the callbacks. False once closed.
+  deliver() {
+    for (;;) {
+      const message = this.parser.next();
+
+      if (!message) return !this.closed;
+
+      switch (message.opcode) {
+        case 2:
+          if (this.onMessage) this.onMessage(message.payload);
+          break;
+
+        case 9: // ping
+          this.enqueue(buildFrame(10, message.payload));
+          break;
+
+        case 10: // pong
+          break;
+
+        case 8: // close
+          this.terminate();
+          return false;
+
+        default: // text frames are not part of this protocol
+          this.terminate();
+          return false;
+      }
+
+      if (this.closed) return false;
+    }
+  }
+
+  enqueue(frame) {
+    this.writeChain = this.writeChain
+      .then(() => this.writer.write(frame))
+      .catch(() => this.terminate());
+  }
+
+  send(bytes) {
+    if (this.closed) throw new Error("origin closed");
+
+    this.enqueue(buildFrame(2, bytes));
+  }
+
+  close() {
+    this.terminate();
+  }
+
+  discard() {
+    this.terminate();
+  }
+
+  terminate() {
+    if (this.closed) return;
+
+    this.closed = true;
+    this.readyState = 3;
+
+    try {
+      this.reader.cancel();
+    } catch {
+      // Already released.
+    }
+
+    try {
+      this.writer.abort();
+    } catch {
+      // Already released.
+    }
+
+    try {
+      (this.secure || this.socket).close();
+    } catch {
+      // Already closed.
+    }
+
+    if (this.resumeWaiter) {
+      const wake = this.resumeWaiter;
+      this.resumeWaiter = null;
+      wake();
+    }
+
+    if (this.onClose) this.onClose();
+  }
+}
+
+let socketConnectOverride = null;
+
+// Test hook: lets the tests supply a fake connect().
+export function __setSocketConnect(fn) {
+  socketConnectOverride = fn;
+}
+
+async function getConnect() {
+  if (socketConnectOverride) return socketConnectOverride;
+
+  const module = await import("cloudflare:sockets");
+
+  return module.connect;
+}
+
+function headerEnd(bytes) {
+  for (let i = 0; i + 3 < bytes.length; i++) {
+    if (
+      bytes[i] === 13 &&
+      bytes[i + 1] === 10 &&
+      bytes[i + 2] === 13 &&
+      bytes[i + 3] === 10
+    ) {
+      return i;
+    }
+  }
+
+  return -1;
+}
+
+// TCP + TLS + HTTP upgrade to a WebSocket, all by hand.
+export async function openRawOrigin(connect, originURL, connectHost, signal) {
+  const url = new URL(originURL);
+  const host = url.hostname;
+  const port = url.port ? Number(url.port) : 443;
+  const hostHeader = url.port ? `${host}:${url.port}` : host;
+  const target = url.pathname + url.search;
+
+  const socket = connect(
+    { hostname: connectHost || host, port },
+    { secureTransport: "starttls", allowHalfOpen: false }
+  );
+
+  const kill = () => {
+    try {
+      socket.close();
+    } catch {
+      // Already closed.
+    }
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      kill();
+      throw new Error("aborted");
+    }
+
+    signal.addEventListener("abort", kill, { once: true });
+  }
+
+  try {
+    const secure = socket.startTls({ expectedServerHostname: host });
+    const writer = secure.writable.getWriter();
+    const reader = secure.readable.getReader();
+
+    const keyBytes = crypto.getRandomValues(new Uint8Array(16));
+    const key = btoa(String.fromCharCode(...keyBytes));
+
+    await writer.write(
+      new TextEncoder().encode(
+        `GET ${target} HTTP/1.1\r\n` +
+          `Host: ${hostHeader}\r\n` +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          "Sec-WebSocket-Version: 13\r\n\r\n"
+      )
+    );
+
+    let buffered = new Uint8Array(0);
+    let end = -1;
+
+    while (end < 0) {
+      const { value, done } = await reader.read();
+
+      if (done) throw new Error("origin closed during the handshake");
+
+      buffered = concatBytes([buffered, value], buffered.length + value.length);
+      end = headerEnd(buffered);
+
+      if (end < 0 && buffered.length > 16384) {
+        throw new Error("origin handshake response too large");
+      }
+    }
+
+    const lines = new TextDecoder().decode(buffered.subarray(0, end)).split("\r\n");
+    const status = /^HTTP\/1\.[01] (\d{3})/.exec(lines[0]);
+
+    if (!status || status[1] !== "101") {
+      throw new Error(`Origin upgrade returned HTTP ${status ? status[1] : "?"}`);
+    }
+
+    let accept = "";
+
+    for (const line of lines.slice(1)) {
+      const colon = line.indexOf(":");
+
+      if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === "sec-websocket-accept") {
+        accept = line.slice(colon + 1).trim();
+      }
+    }
+
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-1", new TextEncoder().encode(key + WS_GUID))
+    );
+
+    if (accept !== btoa(String.fromCharCode(...digest))) {
+      throw new Error("origin sent a bad Sec-WebSocket-Accept");
+    }
+
+    return new RawOrigin({
+      socket,
+      secure,
+      reader,
+      writer,
+      leftover: buffered.subarray(end + 4),
+    });
+  } catch (error) {
+    kill();
+    throw error;
+  }
+}
+
+
+function prettyJson(body, init = {}) {
+  return new Response(JSON.stringify(body, null, 2), {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(init.headers || {}) },
+  });
 }
 
 function safeEqual(a, b) {
@@ -203,17 +811,40 @@ export class TunnelDO {
       TUNNEL_SECRET: env.TUNNEL_SECRET || DEFAULT_SECRET,
       TUNNEL_URL: env.TUNNEL_URL || DEFAULT_TUNNEL_URL,
       ORIGIN_URL: env.ORIGIN_URL || DEFAULT_ORIGIN_URL,
+      ORIGIN_CONNECT_HOST: env.ORIGIN_CONNECT_HOST || "",
     };
 
-    this.ws = null;
-    this.connecting = null;
-    this.streams = new Map();
+    const configured = Number.parseInt(env.TUNNELS, 10);
+    const count =
+      Number.isInteger(configured) &&
+      configured >= 1 &&
+      configured <= MAX_TUNNELS
+        ? configured
+        : DEFAULT_TUNNELS;
 
-    this.reconnectDelay = RECONNECT_MIN_MS;
-    this.reconnectScheduled = false;
-    this.connectedAt = 0;
-    this.lastRx = 0;
+    this.slots = Array.from({ length: count }, (_, index) => ({
+      index,
+      ws: null,
+      connecting: null,
+      connectedAt: 0,
+      lastRx: 0,
+      reconnectDelay: RECONNECT_MIN_MS,
+      nextAttempt: 0, // 0 = no reconnect pending
+      lastDrop: "",
+    }));
+
+    const mode = String(env.ORIGIN_MODE || "fetch").toLowerCase();
+
+    this.originMode = mode === "socket" || mode === "auto" ? mode : "fetch";
+    this.socketDisabledUntil = 0; // auto mode: pause socket dials after repeated failures
+    this.socketFailStreak = 0;
+
+    this.streams = new Map(); // id -> stream (each pinned to one slot)
     this.heartbeat = null;
+    this.alarmAt = 0;
+    this.inflight = 0;
+    this.backlogBytes = 0;
+    this.dialHist = new Array(HIST_LABELS.length).fill(0);
     this.started = Date.now();
 
     this.stats = {
@@ -225,29 +856,68 @@ export class TunnelDO {
       closes: 0,
       unknownCloses: 0,
       malformed: 0,
-      reconnects: 0,
+      tunnelConnects: 0,
+      deadTunnels: 0,
       originDialFailures: 0,
       originDialsFailedFinal: 0,
       hedgedDials: 0,
-      deadTunnels: 0,
-      lastTunnelDropReason: "",
+      dialWins: new Array(ORIGIN_DIAL_ATTEMPTS).fill(0),
+      dialsInFlightPeak: 0,
+      lastDialError: "",
+      backlogBypass: 0,
+      backlogPeakBytes: 0,
+      windowFramesIn: 0,
+      bpStreams: 0,
+      fetchDials: 0,
+      socketDials: 0,
+      socketDialFailures: 0,
+      dialWinsByMode: { fetch: 0, socket: 0 },
+      tunnelBufferedPeak: 0,
+      originBufferedPeak: 0,
     };
+  }
+
+  connectedCount() {
+    return this.slots.filter((s) => s.ws?.readyState === 1).length;
   }
 
   async fetch(request) {
     const path = new URL(request.url).pathname;
 
     if (path === "/health") {
-      return Response.json(
+      const now = Date.now();
+      const perSlot = new Map();
+
+      for (const stream of this.streams.values()) {
+        perSlot.set(stream.slot.index, (perSlot.get(stream.slot.index) || 0) + 1);
+      }
+
+      const connected = this.connectedCount();
+
+      return prettyJson(
         {
-          version: "2r4",
-          tunnel: this.ws?.readyState === 1 ? "connected" : "disconnected",
-          tunnelAgeSeconds: this.ws
-            ? Math.floor((Date.now() - this.connectedAt) / 1000)
-            : 0,
+          version: "2r5",
+          originMode: this.originMode,
+          socketDisabledForMs: Math.max(0, this.socketDisabledUntil - now),
+          tunnel: connected > 0 ? "connected" : "disconnected",
+          tunnelsConnected: connected,
+          tunnelsConfigured: this.slots.length,
+          tunnels: this.slots.map((s) => ({
+            slot: s.index,
+            state: s.ws?.readyState === 1 ? "connected" : "disconnected",
+            ageSeconds: s.ws ? Math.floor((now - s.connectedAt) / 1000) : 0,
+            streams: perSlot.get(s.index) || 0,
+            retryInMs: s.nextAttempt ? Math.max(0, s.nextAttempt - now) : 0,
+            lastDrop: s.lastDrop,
+          })),
           streams: this.streams.size,
           pending: [...this.streams.values()].filter((s) => !s.ws).length,
-          instanceAgeSeconds: Math.floor((Date.now() - this.started) / 1000),
+          dialsInFlight: this.inflight,
+          backlogBytes: this.backlogBytes,
+          dialTime: Object.fromEntries(
+            HIST_LABELS.map((label, i) => [label, this.dialHist[i]])
+          ),
+          instanceAgeSeconds: Math.floor((now - this.started) / 1000),
           ...this.stats,
           note:
             "Counters reset when this object restarts; these are not Cloudflare billing metrics.",
@@ -260,28 +930,38 @@ export class TunnelDO {
       return new Response("Not found", { status: 404 });
     }
 
-    const ok = await this.ensureTunnel();
+    await this.ensureAll();
 
-    return new Response(ok ? "connected" : "disconnected", {
-      status: ok ? 200 : 503,
-    });
+    const connected = this.connectedCount();
+
+    return new Response(
+      connected > 0 ? `connected ${connected}/${this.slots.length}` : "disconnected",
+      { status: connected > 0 ? 200 : 503 }
+    );
   }
 
-  // ---------------------------------------------------------------- tunnel
+  // --------------------------------------------------------------- tunnels
 
-  async ensureTunnel() {
-    if (this.ws?.readyState === 1) return true;
-    if (this.connecting) return this.connecting;
-
-    this.connecting = this.connect().finally(() => {
-      this.connecting = null;
-    });
-
-    return this.connecting;
+  async ensureAll() {
+    await Promise.all(this.slots.map((slot) => this.ensureSlot(slot)));
   }
 
-  async connect() {
+  async ensureSlot(slot) {
+    if (slot.ws?.readyState === 1) return true;
+    if (slot.connecting) return slot.connecting;
+
+    slot.connecting = this.connect(slot).finally(() => {
+      slot.connecting = null;
+    });
+
+    return slot.connecting;
+  }
+
+  async connect(slot) {
     let ws;
+
+    // An attempt is under way: no reconnect is pending any more.
+    slot.nextAttempt = 0;
 
     try {
       if (!this.env.TUNNEL_SECRET || this.env.TUNNEL_SECRET.length < 32) {
@@ -318,7 +998,8 @@ export class TunnelDO {
           headers: {
             Authorization: `Bearer ${this.env.TUNNEL_SECRET}`,
             Upgrade: "websocket",
-            "X-Tunnel-Version": "2",
+            "X-Tunnel-Version": TUNNEL_VERSION,
+            "X-Tunnel-Slot": String(slot.index),
           },
           redirect: "manual",
           signal: controller.signal,
@@ -333,38 +1014,40 @@ export class TunnelDO {
       }
 
       ws = response.webSocket;
-      this.ws = ws;
-      this.connectedAt = Date.now();
-      this.lastRx = this.connectedAt;
+      slot.ws = ws;
+      slot.connectedAt = Date.now();
+      slot.lastRx = slot.connectedAt;
 
       ws.addEventListener("message", (event) => {
-        if (this.ws !== ws) return;
+        if (slot.ws !== ws) return;
 
-        this.lastRx = Date.now();
+        slot.lastRx = Date.now();
         this.stats.tunnelMessagesIn++;
 
         const frame = decodeFrame(event.data);
 
         if (!frame) {
           this.stats.malformed++;
-          this.dropTunnel(ws, "malformed frame");
+          this.dropSlot(slot, ws, "malformed frame");
           return;
         }
 
-        this.handleFrame(frame);
+        this.handleFrame(slot, frame);
       });
 
-      ws.addEventListener("close", () => this.dropTunnel(ws, "closed by peer"));
-      ws.addEventListener("error", () => this.dropTunnel(ws, "socket error"));
+      ws.addEventListener("close", () => this.dropSlot(slot, ws, "closed by peer"));
+      ws.addEventListener("error", () => this.dropSlot(slot, ws, "socket error"));
 
       ws.accept();
 
-      this.startHeartbeat(ws);
-      this.stats.reconnects++;
+      this.startHeartbeat();
+      this.stats.tunnelConnects++;
 
-      // A pending reconnect alarm is no longer needed.
-      if (this.reconnectScheduled) {
-        this.reconnectScheduled = false;
+      // No reconnect pending for this slot any more.
+      if (this.slots.some((s) => !s.ws && s.nextAttempt)) {
+        this.armAlarm();
+      } else if (this.alarmAt) {
+        this.alarmAt = 0;
         this.state.waitUntil(
           this.state.storage.deleteAlarm().catch(() => {})
         );
@@ -372,60 +1055,92 @@ export class TunnelDO {
 
       return true;
     } catch (error) {
-      console.warn("Tunnel connection failed:", error.message);
+      slot.lastDrop = `connect failed: ${error.message}`;
+      console.warn(`Tunnel ${slot.index} connection failed:`, error.message);
 
-      if (ws && this.ws === ws) {
-        this.dropTunnel(ws, "connect error");
+      if (ws && slot.ws === ws) {
+        this.dropSlot(slot, ws, `connect error: ${error.message}`);
       } else {
-        this.scheduleReconnect();
+        this.scheduleReconnect(slot);
       }
 
       return false;
     }
   }
 
-  scheduleReconnect() {
-    if (this.reconnectScheduled) return;
-
-    this.reconnectScheduled = true;
+  scheduleReconnect(slot) {
+    if (slot.nextAttempt) return; // already pending
 
     // Jitter avoids synchronized retries; the cap protects the limits.
-    const base = this.reconnectDelay;
+    const base = slot.reconnectDelay;
     const delay = Math.round(base * (0.75 + Math.random() * 0.5));
 
-    this.reconnectDelay = Math.min(base * 2, RECONNECT_MAX_MS);
+    slot.reconnectDelay = Math.min(base * 2, RECONNECT_MAX_MS);
+    slot.nextAttempt = Date.now() + delay;
+
+    this.armAlarm();
+  }
+
+  // One Durable Object alarm serves all tunnels: it is set to the earliest
+  // pending reconnect time.
+  armAlarm() {
+    let next = 0;
+
+    for (const slot of this.slots) {
+      if (!slot.ws && slot.nextAttempt) {
+        next = next ? Math.min(next, slot.nextAttempt) : slot.nextAttempt;
+      }
+    }
+
+    if (!next || next === this.alarmAt) return;
+
+    this.alarmAt = next;
 
     this.state.waitUntil(
-      this.state.storage.setAlarm(Date.now() + delay).catch((error) => {
-        this.reconnectScheduled = false;
+      this.state.storage.setAlarm(next).catch((error) => {
+        this.alarmAt = 0;
         console.error("Could not schedule reconnect:", error.message);
       })
     );
   }
 
   async alarm() {
-    this.reconnectScheduled = false;
-    await this.ensureTunnel();
+    this.alarmAt = 0;
+
+    const now = Date.now();
+
+    const due = this.slots.filter(
+      (s) => !s.ws && !s.connecting && s.nextAttempt && s.nextAttempt <= now + 50
+    );
+
+    await Promise.all(due.map((slot) => this.ensureSlot(slot)));
+
+    this.armAlarm();
   }
 
-  startHeartbeat(ws) {
-    this.stopHeartbeat();
-
-    if (!HEARTBEAT_MS) return;
+  startHeartbeat() {
+    if (this.heartbeat !== null || !HEARTBEAT_MS) return;
 
     this.heartbeat = setInterval(() => {
-      if (this.ws !== ws) {
-        this.stopHeartbeat();
-        return;
+      const now = Date.now();
+      let any = false;
+
+      for (const slot of this.slots) {
+        const ws = slot.ws;
+        if (!ws) continue;
+
+        any = true;
+
+        if (now - slot.lastRx > DEAD_AFTER_MS) {
+          this.stats.deadTunnels++;
+          this.dropSlot(slot, ws, "heartbeat timeout");
+          continue;
+        }
+
+        this.sendOn(slot, PING, 0);
       }
 
-      if (Date.now() - this.lastRx > DEAD_AFTER_MS) {
-        this.stats.deadTunnels++;
-        this.dropTunnel(ws, "heartbeat timeout");
-        return;
-      }
-
-      this.send(PING, 0);
+      if (!any) this.stopHeartbeat();
     }, HEARTBEAT_MS);
   }
 
@@ -436,59 +1151,63 @@ export class TunnelDO {
     }
   }
 
-  dropTunnel(ws, reason = "unknown") {
+  dropSlot(slot, ws, reason = "unknown") {
     // Ignore late events from a replaced tunnel.
-    if (this.ws !== ws) return;
+    if (slot.ws !== ws) return;
 
-    this.stats.lastTunnelDropReason = `${reason} @ ${new Date().toISOString()}`;
-
-    this.ws = null;
-    this.stopHeartbeat();
+    slot.lastDrop = `${reason} @ ${new Date().toISOString()}`;
+    slot.ws = null;
     closeSocket(ws);
 
-    for (const id of [...this.streams.keys()]) {
-      this.closeStream(id, false);
+    // Only the streams riding on this tunnel die; the others keep running.
+    for (const [id, stream] of [...this.streams]) {
+      if (stream.slot === slot) this.closeStream(id, false);
     }
 
     // Only reset the backoff if the tunnel was actually stable.
-    if (Date.now() - this.connectedAt >= STABLE_MS) {
-      this.reconnectDelay = RECONNECT_MIN_MS;
+    if (Date.now() - slot.connectedAt >= STABLE_MS) {
+      slot.reconnectDelay = RECONNECT_MIN_MS;
     }
 
-    this.scheduleReconnect();
+    this.scheduleReconnect(slot);
   }
 
-  send(type, id, payload) {
-    const ws = this.ws;
+  sendOn(slot, type, id, payload) {
+    const ws = slot.ws;
 
     if (!ws || ws.readyState !== 1) return false;
 
     try {
-      if ((ws.bufferedAmount || 0) > 4 * 1024 * 1024) {
-        throw new Error("slow tunnel");
-      }
-
       ws.send(encodeFrame(type, id, payload));
       this.stats.tunnelMessagesOut++;
 
+      // Recorded for /health only. (It used to drop the whole tunnel when
+      // large, which could kill every stream during one big download.)
+      const buffered = ws.bufferedAmount;
+
+      if (typeof buffered === "number" && buffered > this.stats.tunnelBufferedPeak) {
+        this.stats.tunnelBufferedPeak = buffered;
+      }
+
       return true;
     } catch {
-      this.dropTunnel(ws, "send failed");
+      this.dropSlot(slot, ws, "send failed");
       return false;
     }
   }
 
-  handleFrame({ type, id, payload }) {
+  handleFrame(slot, { type, id, payload }) {
     switch (type) {
       case OPEN:
-        this.openStream(id);
+        this.openStream(id, slot);
         break;
 
       case DATA: {
         const stream = this.streams.get(id);
-        if (!stream) return;
+        if (!stream || stream.slot !== slot) return;
 
         if (!stream.ws) {
+          // Pipelined data that arrived while the origin is still dialing.
           if (stream.pendingBytes + payload.byteLength > MAX_PENDING_BYTES) {
             this.closeStream(id, true);
           } else {
@@ -502,17 +1221,38 @@ export class TunnelDO {
         break;
       }
 
-      case CLOSE:
-        if (!this.streams.has(id)) {
+      case CLOSE: {
+        const stream = this.streams.get(id);
+
+        if (!stream || stream.slot !== slot) {
           this.stats.unknownCloses++;
+          break;
         }
 
         // Never echo a remote CLOSE.
         this.closeStream(id, false);
         break;
+      }
+
+      case WINDOW: {
+        const stream = this.streams.get(id);
+        if (!stream || stream.slot !== slot) return;
+
+        this.stats.windowFramesIn++;
+
+        const credit = new DataView(
+          payload.buffer,
+          payload.byteOffset,
+          payload.byteLength
+        ).getUint32(0);
+
+        stream.credit += credit;
+        this.flushDown(id, stream);
+        break;
+      }
 
       case PING:
-        this.send(PONG, 0);
+        this.sendOn(slot, PONG, 0);
         break;
 
       case PONG:
@@ -520,40 +1260,101 @@ export class TunnelDO {
 
       default:
         this.stats.malformed++;
-        this.dropTunnel(this.ws, "unexpected frame");
+        this.dropSlot(slot, slot.ws, "unexpected frame");
     }
   }
 
   // ---------------------------------------------------------------- origin
 
-  // Resolves with an un-accepted origin WebSocket, or null.
-  // One 10 s budget. If the first attempt is slow (3 s), a second one runs in
-  // parallel and the first to connect wins; if it fails fast, the second
-  // starts immediately. The loser is cancelled or closed.
+  // Which way attempt number `attemptNo` should dial.
+  pickMode(attemptNo) {
+    if (this.originMode === "fetch") return "fetch";
+    if (this.originMode === "socket") return "socket";
+
+    // auto: first attempt over a raw socket, every hedge/retry over fetch()
+    return attemptNo === 1 && Date.now() >= this.socketDisabledUntil
+      ? "socket"
+      : "fetch";
+  }
+
+  noteSocketResult(success) {
+    if (success) {
+      this.socketFailStreak = 0;
+      return;
+    }
+
+    this.stats.socketDialFailures++;
+
+    if (this.originMode !== "auto") return;
+
+    // Typically "cannot connect to a Cloudflare address": stop trying for a while.
+    if (++this.socketFailStreak >= 3) {
+      this.socketFailStreak = 0;
+      this.socketDisabledUntil = Date.now() + 10 * 60 * 1000;
+    }
+  }
+
+  async dialOnce(mode, signal) {
+    if (mode === "socket") {
+      this.stats.socketDials++;
+
+      const connect = await getConnect();
+
+      return openRawOrigin(
+        connect,
+        this.env.ORIGIN_URL,
+        this.env.ORIGIN_CONNECT_HOST,
+        signal
+      );
+    }
+
+    this.stats.fetchDials++;
+
+    const response = await fetch(this.env.ORIGIN_URL, {
+      headers: { Upgrade: "websocket" },
+      redirect: "manual",
+      signal,
+    });
+
+    if (response.status !== 101 || !response.webSocket) {
+      await discard(response);
+      throw new Error(`Origin upgrade returned HTTP ${response.status}`);
+    }
+
+    return new FetchOrigin(response.webSocket);
+  }
+
+  // Resolves with an origin connection (not started yet), or null.
+  // Attempts start at 0 ms and at ORIGIN_HEDGE_AT_MS (if nothing connected
+  // yet); a fast failure starts the next attempt immediately. The first
+  // attempt to connect wins and the rest are cancelled or closed.
   dialOrigin(stream) {
     return new Promise((resolve) => {
       const attempts = [];
+      const timers = [];
       let done = false;
       let started = 0;
       let failed = 0;
-      let hedgeTimer = null;
-      let overallTimer = null;
 
-      const settle = (ws) => {
+      const settle = (origin, attemptNo, mode, countFailure = true) => {
         if (done) return false;
         done = true;
 
-        clearTimeout(hedgeTimer);
-        clearTimeout(overallTimer);
+        for (const timer of timers) clearTimeout(timer);
 
         // Only cancel attempts still dialing (never touch the winner).
         for (const attempt of attempts) {
           if (!attempt.finished) attempt.controller.abort();
         }
 
-        if (!ws) this.stats.originDialsFailedFinal++;
+        if (origin) {
+          this.stats.dialWins[attemptNo - 1]++;
+          this.stats.dialWinsByMode[mode]++;
+        } else if (countFailure) {
+          this.stats.originDialsFailedFinal++;
+        }
 
-        resolve(ws);
+        resolve(origin);
         return true;
       };
 
@@ -561,86 +1362,114 @@ export class TunnelDO {
         if (done || started >= ORIGIN_DIAL_ATTEMPTS) return;
 
         started++;
-        if (started > 1) this.stats.hedgedDials++;
+        const attemptNo = started;
+        const mode = this.pickMode(attemptNo);
+
+        if (attemptNo > 1) this.stats.hedgedDials++;
 
         const attempt = { controller: new AbortController(), finished: false };
         attempts.push(attempt);
 
-        fetch(this.env.ORIGIN_URL, {
-          headers: { Upgrade: "websocket" },
-          redirect: "manual",
-          signal: attempt.controller.signal,
-        })
-          .then(async (response) => {
+        this.inflight++;
+        if (this.inflight > this.stats.dialsInFlightPeak) {
+          this.stats.dialsInFlightPeak = this.inflight;
+        }
+
+        const end = () => {
+          if (!attempt.finished) {
             attempt.finished = true;
+            this.inflight--;
+          }
+        };
 
-            if (response.status !== 101 || !response.webSocket) {
-              await discard(response);
-              throw new Error(`Origin upgrade returned HTTP ${response.status}`);
-            }
+        (async () => {
+          try {
+            const origin = await this.dialOnce(mode, attempt.controller.signal);
 
-            return response.webSocket;
-          })
-          .then((ws) => {
+            end();
+
+            if (mode === "socket") this.noteSocketResult(true);
+
             // Lost the race (or the stream was cancelled): don't leak it.
-            if (!settle(ws)) closeUnaccepted(ws);
-          })
-          .catch(() => {
-            attempt.finished = true;
+            if (!settle(origin, attemptNo, mode)) origin.discard();
+          } catch (error) {
+            end();
 
             if (done) return;
 
             failed++;
             this.stats.originDialFailures++;
+            this.stats.lastDialError = `${mode}: ${String(error?.message || error)}`;
+
+            if (mode === "socket") this.noteSocketResult(false);
 
             if (started < ORIGIN_DIAL_ATTEMPTS) {
-              launch(); // 1st failed fast: retry right away
+              launch(); // fast failure: try again right away
             } else if (failed >= started) {
-              settle(null);
+              settle(null, 0, mode);
             }
-          });
+          }
+        })();
       };
 
-      stream.abortDial = () => settle(null);
+      stream.abortDial = () => settle(null, 0, "fetch", false);
 
-      hedgeTimer = setTimeout(launch, ORIGIN_HEDGE_MS);
-      overallTimer = setTimeout(() => settle(null), ORIGIN_DIAL_TIMEOUT_MS);
+      for (const ms of ORIGIN_HEDGE_AT_MS) {
+        timers.push(setTimeout(launch, ms));
+      }
+
+      timers.push(setTimeout(() => settle(null, 0, "fetch"), ORIGIN_DIAL_TIMEOUT_MS));
 
       launch();
     });
   }
 
-  openStream(id) {
+  observeDial(ms) {
+    let i = 0;
+
+    while (i < HIST_BOUNDS.length && ms >= HIST_BOUNDS[i]) i++;
+
+    this.dialHist[i]++;
+  }
+
+  openStream(id, slot) {
     if (this.streams.has(id)) return;
 
-    if (this.streams.size >= MAX_STREAMS || !this.ws) {
-      this.send(CLOSE, id);
+    if (this.streams.size >= MAX_STREAMS || !slot.ws) {
+      this.sendOn(slot, CLOSE, id);
       return;
     }
 
     const stream = {
-      ws: null,
+      slot,
+      tunnel: slot.ws,
+      ws: null, // the origin connection once dialed
+      bp: false, // true when the origin supports real backpressure
       pending: [],
       pendingBytes: 0,
       abortDial: null,
+      opened: Date.now(),
+      credit: INITIAL_WINDOW,
+      outQueue: [],
+      outHead: 0,
+      outBytes: 0,
     };
-
-    const tunnel = this.ws;
 
     this.streams.set(id, stream);
     this.stats.opens++;
 
-    this.state.waitUntil(this.bindOrigin(id, stream, tunnel));
+    this.state.waitUntil(this.bindOrigin(id, stream));
   }
 
-  async bindOrigin(id, stream, tunnel) {
+  async bindOrigin(id, stream) {
+    const { slot, tunnel } = stream;
     const origin = await this.dialOrigin(stream);
 
     stream.abortDial = null;
 
-    // Stream cancelled (or tunnel replaced) while we were dialing.
-    if (this.streams.get(id) !== stream || this.ws !== tunnel) {
-      if (origin) closeUnaccepted(origin);
+    // Stream cancelled (or its tunnel replaced) while we were dialing.
+    if (this.streams.get(id) !== stream || slot.ws !== tunnel) {
+      if (origin) origin.discard();
 
       if (this.streams.get(id) === stream) {
         this.closeStream(id, true);
@@ -654,14 +1483,15 @@ export class TunnelDO {
       return;
     }
 
+    this.observeDial(Date.now() - stream.opened);
+
     stream.ws = origin;
 
-    origin.addEventListener("message", (event) => {
-      if (this.streams.get(id) !== stream || this.ws !== tunnel) return;
+    origin.onMessage = (data) => {
+      if (this.streams.get(id) !== stream || slot.ws !== tunnel) return;
 
       this.stats.originMessagesIn++;
 
-      const data = event.data;
       let bytes;
 
       if (data instanceof ArrayBuffer) {
@@ -678,29 +1508,29 @@ export class TunnelDO {
         return;
       }
 
-      // Split large origin messages into small protocol frames. This keeps a
-      // single download from monopolizing the shared tunnel writer and makes
-      // scheduling between concurrent streams more responsive.
-      for (let offset = 0; offset < bytes.byteLength; offset += FORWARD_CHUNK_BYTES) {
-        if (this.streams.get(id) !== stream || this.ws !== tunnel) return;
-        const end = Math.min(offset + FORWARD_CHUNK_BYTES, bytes.byteLength);
-        if (!this.send(DATA, id, bytes.subarray(offset, end))) return;
-      }
-    });
+      this.pushDown(id, stream, bytes);
+    };
 
-    const end = () => {
+    origin.onClose = () => {
       if (this.streams.get(id) === stream) {
         this.closeStream(id, true);
       }
     };
 
-    origin.addEventListener("close", end);
-    origin.addEventListener("error", end);
+    origin.start();
 
-    origin.accept();
+    // Tell Go this stream has real backpressure: it will then hand out credit
+    // only once the user really has the data. Must come before READY.
+    if (origin.supportsBackpressure) {
+      stream.bp = true;
+      this.stats.bpStreams++;
 
-    // Go waits for this before reading the client's payload.
-    if (!this.send(READY, id)) return;
+      if (!this.sendOn(slot, FLAGS, id, new Uint8Array([FLAG_BACKPRESSURE]))) return;
+    }
+
+    // Tells Go the origin is connected (Go may already have sent the first
+    // bytes, which were buffered in `pending`).
+    if (!this.sendOn(slot, READY, id)) return;
 
     for (const bytes of stream.pending) {
       if (!this.writeOrigin(id, stream, bytes)) break;
@@ -710,18 +1540,98 @@ export class TunnelDO {
     stream.pendingBytes = 0;
   }
 
+  // Origin -> Go. Sends right away while the stream has credit and nothing is
+  // waiting; otherwise the data waits in the stream's own queue (and, for a
+  // socket origin, the socket is paused so the origin itself slows down).
+  pushDown(id, stream, bytes) {
+    const length = bytes.byteLength;
+
+    if (stream.outHead === stream.outQueue.length && stream.credit > 0) {
+      stream.credit -= length;
+      this.sendOn(stream.slot, DATA, id, bytes);
+
+      if (stream.credit <= 0) stream.ws.pause();
+
+      return;
+    }
+
+    if (
+      stream.outBytes + length > MAX_STREAM_BACKLOG ||
+      this.backlogBytes + length > MAX_TOTAL_BACKLOG
+    ) {
+      // Too much is waiting here. Do NOT close the stream (that is what made
+      // downloads fail): hand everything over, in order, and let the Go relay
+      // (which has disk to spare) do the waiting.
+      this.stats.backlogBypass++;
+      this.flushDown(id, stream, true);
+
+      if (this.streams.get(id) !== stream) return;
+
+      stream.credit -= length;
+      this.sendOn(stream.slot, DATA, id, bytes);
+      return;
+    }
+
+    stream.outQueue.push(bytes);
+    stream.outBytes += length;
+    this.backlogBytes += length;
+
+    if (this.backlogBytes > this.stats.backlogPeakBytes) {
+      this.stats.backlogPeakBytes = this.backlogBytes;
+    }
+
+    stream.ws.pause();
+  }
+
+  flushDown(id, stream, force = false) {
+    while (
+      stream.outHead < stream.outQueue.length &&
+      (force || stream.credit > 0) &&
+      this.streams.get(id) === stream
+    ) {
+      const bytes = stream.outQueue[stream.outHead];
+      stream.outQueue[stream.outHead++] = null;
+
+      stream.outBytes -= bytes.byteLength;
+      this.backlogBytes -= bytes.byteLength;
+      stream.credit -= bytes.byteLength;
+
+      if (!this.sendOn(stream.slot, DATA, id, bytes)) return;
+    }
+
+    if (stream.outHead === stream.outQueue.length) {
+      stream.outQueue = [];
+      stream.outHead = 0;
+    } else if (stream.outHead > 256) {
+      stream.outQueue = stream.outQueue.slice(stream.outHead);
+      stream.outHead = 0;
+    }
+
+    // Queue empty and credit available: let the origin talk again.
+    if (
+      stream.ws &&
+      stream.outHead === stream.outQueue.length &&
+      stream.credit > 0 &&
+      this.streams.get(id) === stream
+    ) {
+      stream.ws.resume();
+    }
+  }
+
   writeOrigin(id, stream, bytes) {
     if (this.streams.get(id) !== stream || !stream.ws) {
       return false;
     }
 
     try {
-      if ((stream.ws.bufferedAmount || 0) > 4 * 1024 * 1024) {
-        throw new Error("slow origin");
-      }
-
       stream.ws.send(bytes);
       this.stats.originMessagesOut++;
+
+      const buffered = stream.ws.ws?.bufferedAmount;
+
+      if (typeof buffered === "number" && buffered > this.stats.originBufferedPeak) {
+        this.stats.originBufferedPeak = buffered;
+      }
 
       return true;
     } catch {
@@ -742,13 +1652,18 @@ export class TunnelDO {
     stream.pending = [];
     stream.pendingBytes = 0;
 
+    this.backlogBytes -= stream.outBytes;
+    stream.outBytes = 0;
+    stream.outQueue = [];
+    stream.outHead = 0;
+
     if (stream.abortDial) stream.abortDial();
 
-    closeSocket(stream.ws);
+    if (stream.ws) stream.ws.close();
     this.stats.closes++;
 
     if (notify) {
-      this.send(CLOSE, id);
+      this.sendOn(stream.slot, CLOSE, id);
     }
   }
-          }
+}
