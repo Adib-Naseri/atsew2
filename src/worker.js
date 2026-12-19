@@ -1,4 +1,26 @@
-// Protocol v2 frames, tunnel handshake v4.  (Worker revision 5)
+// Protocol v2 frames, tunnel handshake v5.  (Worker revision 6)
+//
+// Revision 6 - what the logs of revision 5 showed:
+//  - Upload flow control. The Worker now returns upload credit (WINDOW frames
+//    to Go) as it passes data on to the origin, and holds it back while the
+//    origin socket is congested (bufferedAmount is a real signal on Workers).
+//    A big upload can no longer flood the tunnel, delay every new connection
+//    behind it, or pile up in this Durable Object's memory.
+//  - Tunnels come back faster: 6 s connect timeout (was 10 s, and a connect
+//    that takes longer is dead anyway), reconnect backoff capped at 20 s (was
+//    60 s), tunnel heartbeat 15 s / dead after 45 s.
+//  - Optional warm pool (ORIGIN_POOL=1..4, default 0 = off). Every new
+//    connection normally pays the TLS + WebSocket handshake to the origin
+//    (250-500 ms on your path). With a pool, a few origin sockets are opened
+//    ahead of time, only while connections are being opened, and live for just
+//    ORIGIN_POOL_TTL_MS (default 2500 ms, below typical server handshake
+//    timeouts). Sockets that die while idle are noticed by their close event
+//    and never handed out. /health shows poolHits / poolMisses / poolDiedIdle.
+//  - /health keeps a history of tunnel connects, drops and their reasons
+//    (recentEvents), including the close code, so a problem that is over can
+//    still be diagnosed.
+//
+// Revision 5 notes:
 //
 // Revision 5 - large downloads ("unexpected end of stream"):
 //  - A stream is never closed just because its backlog got big. Past the
@@ -43,7 +65,7 @@ const READY = 7;
 const MAX_PAYLOAD = 2 * 1024 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
 const MAX_STREAMS = 192; // across all tunnels (was 128; keep Go in sync)
-const RECONNECT_MAX_MS = 60000;
+const RECONNECT_MAX_MS = 20000;
 
 // Per-stream flow control (download direction, origin -> user).
 // A stream may have INITIAL_WINDOW bytes (more once Go has granted extra) in
@@ -52,18 +74,25 @@ const RECONNECT_MAX_MS = 60000;
 // and delay small requests. Past the backlog caps below the data is sent on
 // anyway instead of closing the stream.
 const INITIAL_WINDOW = 512 * 1024;
+
+// Upload flow control (user -> origin). Credit goes back to Go in blocks of at
+// least UP_GRANT_MIN; while the origin socket holds more than UP_LOW_WATER
+// unsent bytes the credit is held back and re-checked every UP_POLL_MS.
+const UP_GRANT_MIN = 64 * 1024;
+const UP_LOW_WATER = 512 * 1024;
+const UP_POLL_MS = 25;
 const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
 const MAX_TOTAL_BACKLOG = 64 * 1024 * 1024;
 
 // Tunnels. Override with the TUNNELS variable (1-6).
-const TUNNEL_VERSION = "4";
+const TUNNEL_VERSION = "5";
 const DEFAULT_TUNNELS = 3;
 const MAX_TUNNELS = 6;
 
 // Reconnect (per tunnel)
 const RECONNECT_MIN_MS = 1000;
 const STABLE_MS = 30000; // backoff only resets after this much uptime
-const TUNNEL_DIAL_TIMEOUT_MS = 10000;
+const TUNNEL_DIAL_TIMEOUT_MS = 6000;
 
 // Origin dialing: one 10 s budget, extra parallel attempts at these times.
 const ORIGIN_DIAL_TIMEOUT_MS = 10000;
@@ -71,8 +100,8 @@ const ORIGIN_HEDGE_AT_MS = [700, 1800];
 const ORIGIN_DIAL_ATTEMPTS = 1 + ORIGIN_HEDGE_AT_MS.length;
 
 // Heartbeat (set HEARTBEAT_MS = 0 to disable)
-const HEARTBEAT_MS = 25000;
-const DEAD_AFTER_MS = 80000;
+const HEARTBEAT_MS = 15000;
+const DEAD_AFTER_MS = 45000;
 
 const HIST_BOUNDS = [250, 500, 1000, 2000, 4000, 8000];
 const HIST_LABELS = ["<250ms", "<500ms", "<1s", "<2s", "<4s", "<8s", ">=8s"];
@@ -181,6 +210,7 @@ class FetchOrigin {
     this.supportsBackpressure = false;
     this.onMessage = null;
     this.onClose = null;
+    this.started = false;
 
     ws.addEventListener("message", (event) => {
       if (this.onMessage) this.onMessage(event.data);
@@ -198,7 +228,16 @@ class FetchOrigin {
     return this.ws.readyState;
   }
 
+  // Bytes accepted by send() that have not left yet.
+  buffered() {
+    const n = this.ws.bufferedAmount;
+    return typeof n === "number" ? n : 0;
+  }
+
   start() {
+    if (this.started) return; // a pooled socket was started when it was dialed
+
+    this.started = true;
     this.ws.accept();
   }
 
@@ -446,6 +485,7 @@ class RawOrigin {
     this.paused = false;
     this.resumeWaiter = null;
     this.writeChain = Promise.resolve();
+    this.pendingBytes = 0;
 
     if (leftover && leftover.byteLength) this.parser.push(leftover);
   }
@@ -534,10 +574,26 @@ class RawOrigin {
     }
   }
 
+  buffered() {
+    return this.pendingBytes;
+  }
+
   enqueue(frame) {
+    const size = frame.byteLength;
+
+    this.pendingBytes += size;
+
     this.writeChain = this.writeChain
       .then(() => this.writer.write(frame))
-      .catch(() => this.terminate());
+      .then(
+        () => {
+          this.pendingBytes -= size;
+        },
+        () => {
+          this.pendingBytes -= size;
+          this.terminate();
+        }
+      );
   }
 
   send(bytes) {
@@ -836,6 +892,18 @@ export class TunnelDO {
     const mode = String(env.ORIGIN_MODE || "fetch").toLowerCase();
 
     this.originMode = mode === "socket" || mode === "auto" ? mode : "fetch";
+
+    const poolSize = Number.parseInt(env.ORIGIN_POOL, 10);
+    const poolTtl = Number.parseInt(env.ORIGIN_POOL_TTL_MS, 10);
+    const poolDemand = Number.parseInt(env.ORIGIN_POOL_DEMAND_MS, 10);
+
+    this.poolSize = Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 4 ? poolSize : 0;
+    this.poolTtlMs = Number.isInteger(poolTtl) && poolTtl >= 200 ? poolTtl : 2500;
+    this.poolDemandMs = Number.isInteger(poolDemand) && poolDemand >= 500 ? poolDemand : 15000;
+    this.pool = []; // { origin, born }, idle sockets waiting for a stream
+    this.poolWarming = 0;
+    this.poolTimer = null;
+    this.lastOpenAt = 0;
     this.socketDisabledUntil = 0; // auto mode: pause socket dials after repeated failures
     this.socketFailStreak = 0;
 
@@ -844,8 +912,12 @@ export class TunnelDO {
     this.alarmAt = 0;
     this.inflight = 0;
     this.backlogBytes = 0;
+    this.events = [];
+    this.upDeferred = new Map(); // id -> stream whose upload credit is held back
+    this.upTimer = null;
     this.dialHist = new Array(HIST_LABELS.length).fill(0);
     this.started = Date.now();
+    this.event("Durable Object started");
 
     this.stats = {
       tunnelMessagesIn: 0,
@@ -874,7 +946,26 @@ export class TunnelDO {
       dialWinsByMode: { fetch: 0, socket: 0 },
       tunnelBufferedPeak: 0,
       originBufferedPeak: 0,
+      poolHits: 0,
+      poolMisses: 0,
+      poolDials: 0,
+      poolDialFailures: 0,
+      poolExpired: 0,
+      poolDiedIdle: 0,
+      poolUnsolicited: 0,
+      upWindowFramesOut: 0,
+      upDeferrals: 0,
+      upBufferedPeak: 0,
+      tunnelDrops: 0,
     };
+  }
+
+  event(message) {
+    const stamp = new Date().toISOString().slice(5, 19).replace("T", " ") + "Z";
+
+    this.events.push(`${stamp} ${message}`);
+
+    if (this.events.length > 60) this.events.shift();
   }
 
   connectedCount() {
@@ -896,7 +987,8 @@ export class TunnelDO {
 
       return prettyJson(
         {
-          version: "2r5",
+          version: "2r6",
+          startedAt: new Date(this.started).toISOString(),
           originMode: this.originMode,
           socketDisabledForMs: Math.max(0, this.socketDisabledUntil - now),
           tunnel: connected > 0 ? "connected" : "disconnected",
@@ -913,11 +1005,14 @@ export class TunnelDO {
           streams: this.streams.size,
           pending: [...this.streams.values()].filter((s) => !s.ws).length,
           dialsInFlight: this.inflight,
+          uploadCreditHeldBack: this.upDeferred.size,
+          originPool: { size: this.poolSize, idleNow: this.pool.length, ttlMs: this.poolTtlMs },
           backlogBytes: this.backlogBytes,
           dialTime: Object.fromEntries(
             HIST_LABELS.map((label, i) => [label, this.dialHist[i]])
           ),
           instanceAgeSeconds: Math.floor((now - this.started) / 1000),
+          recentEvents: this.events,
           ...this.stats,
           note:
             "Counters reset when this object restarts; these are not Cloudflare billing metrics.",
@@ -1035,13 +1130,24 @@ export class TunnelDO {
         this.handleFrame(slot, frame);
       });
 
-      ws.addEventListener("close", () => this.dropSlot(slot, ws, "closed by peer"));
-      ws.addEventListener("error", () => this.dropSlot(slot, ws, "socket error"));
+      ws.addEventListener("close", (event) => {
+        const code = event && event.code !== undefined ? event.code : "?";
+        const why = event && event.reason ? `: ${event.reason}` : "";
+
+        this.dropSlot(slot, ws, `closed by peer (code ${code}${why})`);
+      });
+
+      ws.addEventListener("error", (event) => {
+        const why = event && event.message ? `: ${event.message}` : "";
+
+        this.dropSlot(slot, ws, `socket error${why}`);
+      });
 
       ws.accept();
 
       this.startHeartbeat();
       this.stats.tunnelConnects++;
+      this.event(`tunnel ${slot.index} connected`);
 
       // No reconnect pending for this slot any more.
       if (this.slots.some((s) => !s.ws && s.nextAttempt)) {
@@ -1056,6 +1162,7 @@ export class TunnelDO {
       return true;
     } catch (error) {
       slot.lastDrop = `connect failed: ${error.message}`;
+      this.event(`tunnel ${slot.index} connect failed: ${error.message}`);
       console.warn(`Tunnel ${slot.index} connection failed:`, error.message);
 
       if (ws && slot.ws === ws) {
@@ -1156,6 +1263,10 @@ export class TunnelDO {
     if (slot.ws !== ws) return;
 
     slot.lastDrop = `${reason} @ ${new Date().toISOString()}`;
+    this.stats.tunnelDrops++;
+    this.event(
+      `tunnel ${slot.index} dropped after ${Math.round((Date.now() - slot.connectedAt) / 1000)} s: ${reason}`
+    );
     slot.ws = null;
     closeSocket(ws);
 
@@ -1214,8 +1325,8 @@ export class TunnelDO {
             stream.pending.push(payload);
             stream.pendingBytes += payload.byteLength;
           }
-        } else {
-          this.writeOrigin(id, stream, payload);
+        } else if (this.writeOrigin(id, stream, payload)) {
+          this.noteUploaded(id, stream, payload.byteLength);
         }
 
         break;
@@ -1324,11 +1435,125 @@ export class TunnelDO {
     return new FetchOrigin(response.webSocket);
   }
 
+  // ---- warm pool (opt-in) ----
+
+  // A fresh idle socket, or null. Newest first; dead or old ones are dropped.
+  takePooled() {
+    const now = Date.now();
+
+    while (this.pool.length) {
+      const entry = this.pool.pop();
+
+      if (entry.origin.readyState === 1 && now - entry.born < this.poolTtlMs) {
+        entry.origin.onMessage = null;
+        entry.origin.onClose = null;
+        return entry.origin;
+      }
+
+      this.stats.poolExpired++;
+      entry.origin.close();
+    }
+
+    return null;
+  }
+
+  poolRemove(entry) {
+    const at = this.pool.indexOf(entry);
+
+    if (at >= 0) this.pool.splice(at, 1);
+  }
+
+  // Keeps poolSize idle sockets ready, but only while streams are being
+  // opened: an idle tunnel makes no extra connections.
+  refillPool() {
+    if (!this.poolSize || this.connectedCount() === 0) return;
+    if (Date.now() - this.lastOpenAt > this.poolDemandMs) return;
+
+    const want = this.poolSize - this.pool.length - this.poolWarming;
+
+    for (let i = 0; i < want; i++) {
+      this.poolWarming++;
+      this.state.waitUntil(this.warmOne());
+    }
+  }
+
+  async warmOne() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+
+    try {
+      this.stats.poolDials++;
+
+      const origin = await this.dialOnce("fetch", controller.signal);
+      const entry = { origin, born: Date.now() };
+
+      // Idle sockets must not talk, and a close while idle takes them out.
+      origin.onMessage = () => {
+        this.stats.poolUnsolicited++;
+        this.poolRemove(entry);
+        origin.close();
+      };
+
+      origin.onClose = () => {
+        this.stats.poolDiedIdle++;
+        this.poolRemove(entry);
+      };
+
+      origin.start(); // so close events are delivered while idle
+      this.pool.push(entry);
+    } catch {
+      this.stats.poolDialFailures++;
+    } finally {
+      clearTimeout(timer);
+      this.poolWarming--;
+    }
+  }
+
+  startPoolTimer() {
+    if (this.poolTimer !== null || !this.poolSize) return;
+
+    this.poolTimer = setInterval(() => {
+      const now = Date.now();
+
+      for (const entry of [...this.pool]) {
+        if (entry.origin.readyState !== 1 || now - entry.born >= this.poolTtlMs) {
+          this.poolRemove(entry);
+          this.stats.poolExpired++;
+          entry.origin.close();
+        }
+      }
+
+      if (now - this.lastOpenAt > this.poolDemandMs) {
+        // No streams for a while: let the pool run dry and stop the timer.
+        if (this.pool.length === 0 && this.poolWarming === 0) {
+          clearInterval(this.poolTimer);
+          this.poolTimer = null;
+        }
+
+        return;
+      }
+
+      this.refillPool();
+    }, 1000);
+  }
+
   // Resolves with an origin connection (not started yet), or null.
   // Attempts start at 0 ms and at ORIGIN_HEDGE_AT_MS (if nothing connected
   // yet); a fast failure starts the next attempt immediately. The first
   // attempt to connect wins and the rest are cancelled or closed.
   dialOrigin(stream) {
+    if (this.poolSize) {
+      const pooled = this.takePooled();
+
+      if (pooled) {
+        this.stats.poolHits++;
+        this.refillPool();
+        return Promise.resolve(pooled);
+      }
+
+      this.stats.poolMisses++;
+    }
+
     return new Promise((resolve) => {
       const attempts = [];
       const timers = [];
@@ -1453,10 +1678,14 @@ export class TunnelDO {
       outQueue: [],
       outHead: 0,
       outBytes: 0,
+      upOwed: 0, // upload bytes handed to the origin, not yet credited to Go
     };
 
     this.streams.set(id, stream);
     this.stats.opens++;
+    this.lastOpenAt = Date.now();
+    this.startPoolTimer();
+    this.refillPool();
 
     this.state.waitUntil(this.bindOrigin(id, stream));
   }
@@ -1532,12 +1761,79 @@ export class TunnelDO {
     // bytes, which were buffered in `pending`).
     if (!this.sendOn(slot, READY, id)) return;
 
+    let flushed = 0;
+
     for (const bytes of stream.pending) {
       if (!this.writeOrigin(id, stream, bytes)) break;
+      flushed += bytes.byteLength;
     }
 
     stream.pending = [];
     stream.pendingBytes = 0;
+
+    if (flushed > 0) this.noteUploaded(id, stream, flushed);
+  }
+
+  // ---- upload credit (user -> origin) ----
+
+  // Data of this stream has been handed to the origin socket: give Go credit
+  // for it, unless the origin socket is congested.
+  noteUploaded(id, stream, bytes) {
+    stream.upOwed += bytes;
+    this.grantUp(id, stream, false);
+  }
+
+  grantUp(id, stream, force) {
+    if (stream.upOwed <= 0 || !stream.ws) return;
+    if (!force && stream.upOwed < UP_GRANT_MIN) return;
+
+    const buffered = stream.ws.buffered();
+
+    if (buffered > this.stats.upBufferedPeak) this.stats.upBufferedPeak = buffered;
+
+    if (buffered > UP_LOW_WATER) {
+      // The origin is not taking data as fast as it arrives: hold the credit
+      // back, so Go stops sending (and the phone gets TCP backpressure).
+      if (!this.upDeferred.has(id)) {
+        this.upDeferred.set(id, stream);
+        this.stats.upDeferrals++;
+        this.startUpTimer();
+      }
+
+      return;
+    }
+
+    const owed = stream.upOwed;
+    stream.upOwed = 0;
+    this.upDeferred.delete(id);
+
+    const payload = new Uint8Array(4);
+    new DataView(payload.buffer).setUint32(0, Math.min(owed, 0xffffffff));
+
+    this.stats.upWindowFramesOut++;
+    this.sendOn(stream.slot, WINDOW, id, payload);
+  }
+
+  startUpTimer() {
+    if (this.upTimer !== null) return;
+
+    this.upTimer = setInterval(() => this.tickUp(), UP_POLL_MS);
+  }
+
+  tickUp() {
+    for (const [id, stream] of [...this.upDeferred]) {
+      if (this.streams.get(id) !== stream) {
+        this.upDeferred.delete(id);
+        continue;
+      }
+
+      this.grantUp(id, stream, true);
+    }
+
+    if (this.upDeferred.size === 0 && this.upTimer !== null) {
+      clearInterval(this.upTimer);
+      this.upTimer = null;
+    }
   }
 
   // Origin -> Go. Sends right away while the stream has credit and nothing is
@@ -1656,6 +1952,7 @@ export class TunnelDO {
     stream.outBytes = 0;
     stream.outQueue = [];
     stream.outHead = 0;
+    this.upDeferred.delete(id);
 
     if (stream.abortDial) stream.abortDial();
 
