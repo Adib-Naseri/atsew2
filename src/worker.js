@@ -49,7 +49,7 @@ const DEFAULT_SECRET =
   "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49";
 
 const DEFAULT_TUNNEL_URL = "https://sdk.live98.ir/__current/location";
-const DEFAULT_ORIGIN_URL = "https://cgi.l73.ir/Telegram=@AmyraxVPN";
+const DEFAULT_ORIGIN_URL = "https://km.l73.ir/vl/3gCUKf9h9ez9ljDPN7RKcurnWt8XSVqw";
 
 const OPEN = 1;
 const DATA = 2;
