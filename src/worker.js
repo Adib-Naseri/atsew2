@@ -1,4 +1,26 @@
-// Protocol v2 frames, tunnel handshake v5.  (Worker revision 6)
+// Protocol v2 frames, tunnel handshake v5.  (Worker revision 7)
+//
+// Revision 7 - your Instagram benchmark (comment GIFs / images):
+//  - DO_LOCATION_HINT / DO_NAME: choose where the Durable Object runs. Every
+//    round trip of every new connection crosses the Go <-> Worker link, so the
+//    distance of the object from your Go server multiplies everything. Set
+//    DO_LOCATION_HINT=me (or eeur, weur, ...) together with a NEW DO_NAME
+//    (e.g. main2): the hint only applies when an object is first created.
+//    /health shows where it actually runs (location.colo) and the Go relay's
+//    /health shows the round trip to it (rttMinMs).
+//  - The origin pool is ON by default (2 sockets, 2.5 s lifetime, only while
+//    connections are being opened) and switches itself off for 10 minutes if
+//    the origin keeps killing idle sockets or pooled sockets keep failing
+//    right after use. ORIGIN_POOL=0 turns it off.
+//  - 4 tunnels by default (more parallel paths across the border).
+//  - Priority scheduler for everything sent to Go. READY, PONG, credit frames
+//    and the first 512 KB of every stream (a new connection: handshake, a
+//    comment GIF) go before bulk data (a reel video), and the tunnel socket's
+//    own buffer is kept shallow (bufferedAmount) so those frames really are
+//    next on the wire. Before, one fast video could bury every new connection:
+//    measured ping round trips of 9-45 seconds under a saturating download.
+//
+// Revision 6 notes:
 //
 // Revision 6 - what the logs of revision 5 showed:
 //  - Upload flow control. The Worker now returns upload credit (WINDOW frames
@@ -49,7 +71,7 @@ const DEFAULT_SECRET =
   "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49";
 
 const DEFAULT_TUNNEL_URL = "https://sdk.live98.ir/__current/location";
-const DEFAULT_ORIGIN_URL = "https://geek.l73.ir/Telegram=@AmyraxVPN";
+const DEFAULT_ORIGIN_URL = "https://cgi.l73.ir/Telegram=@AmyraxVPN";
 
 const OPEN = 1;
 const DATA = 2;
@@ -82,11 +104,17 @@ const UP_GRANT_MIN = 64 * 1024;
 const UP_LOW_WATER = 512 * 1024;
 const UP_POLL_MS = 25;
 const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
-const MAX_TOTAL_BACKLOG = 64 * 1024 * 1024;
+const MAX_TOTAL_BACKLOG = 40 * 1024 * 1024;
+
+// Outbound priority scheduler (Worker -> Go).
+const PACE_BYTES = 128 * 1024; // keep at most this much in the socket's own buffer
+const PACE_MS = 4; // how often to look again while the socket is full
+const YOUNG_DOWN_BYTES = 512 * 1024; // the first bytes of a stream are high priority
+const SCHED_CAP = 24 * 1024 * 1024; // bulk frames held here at most; beyond it they go out at once
 
 // Tunnels. Override with the TUNNELS variable (1-6).
 const TUNNEL_VERSION = "5";
-const DEFAULT_TUNNELS = 3;
+const DEFAULT_TUNNELS = 4;
 const MAX_TUNNELS = 6;
 
 // Reconnect (per tunnel)
@@ -254,6 +282,40 @@ class FetchOrigin {
 
   discard() {
     closeUnaccepted(this.ws);
+  }
+}
+
+// A FIFO that does not copy on shift.
+class FrameQueue {
+  constructor() {
+    this.items = [];
+    this.head = 0;
+  }
+
+  get length() {
+    return this.items.length - this.head;
+  }
+
+  push(item) {
+    this.items.push(item);
+  }
+
+  shift() {
+    const item = this.items[this.head];
+
+    this.items[this.head++] = undefined;
+
+    if (this.head > 1024 && this.head * 2 > this.items.length) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+
+    return item;
+  }
+
+  clear() {
+    this.items = [];
+    this.head = 0;
   }
 }
 
@@ -785,6 +847,20 @@ function prettyJson(body, init = {}) {
   });
 }
 
+const DO_HINTS = new Set(["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"]);
+
+// The one tunnel object. DO_NAME picks which object (a new name = a new object,
+// created near the first caller or at DO_LOCATION_HINT).
+export function tunnelStub(env) {
+  const name = String(env.DO_NAME || "main");
+  const id = env.TUNNEL.idFromName(name);
+  const hint = String(env.DO_LOCATION_HINT || "").toLowerCase();
+
+  return DO_HINTS.has(hint)
+    ? env.TUNNEL.get(id, { locationHint: hint })
+    : env.TUNNEL.get(id);
+}
+
 function safeEqual(a, b) {
   if (a.length !== b.length) return false;
 
@@ -839,7 +915,7 @@ export default {
       });
     }
 
-    const stub = env.TUNNEL.get(env.TUNNEL.idFromName("main"));
+    const stub = tunnelStub(env);
 
     return stub.fetch(
       `https://internal/${path === "/health" ? "health" : "keepalive"}`
@@ -847,7 +923,7 @@ export default {
   },
 
   async scheduled(_event, env) {
-    const stub = env.TUNNEL.get(env.TUNNEL.idFromName("main"));
+    const stub = tunnelStub(env);
 
     const response = await stub.fetch("https://internal/keepalive");
 
@@ -868,6 +944,8 @@ export class TunnelDO {
       TUNNEL_URL: env.TUNNEL_URL || DEFAULT_TUNNEL_URL,
       ORIGIN_URL: env.ORIGIN_URL || DEFAULT_ORIGIN_URL,
       ORIGIN_CONNECT_HOST: env.ORIGIN_CONNECT_HOST || "",
+      DO_NAME: env.DO_NAME || "main",
+      DO_LOCATION_HINT: env.DO_LOCATION_HINT || "",
     };
 
     const configured = Number.parseInt(env.TUNNELS, 10);
@@ -887,7 +965,11 @@ export class TunnelDO {
       reconnectDelay: RECONNECT_MIN_MS,
       nextAttempt: 0, // 0 = no reconnect pending
       lastDrop: "",
+      hiQ: new FrameQueue(), // frames waiting to be written: urgent ...
+      loQ: new FrameQueue(), // ... and bulk
+      pumpTimer: null,
     }));
+    this.schedBytes = 0; // bytes waiting in the scheduler queues, all tunnels
 
     const mode = String(env.ORIGIN_MODE || "fetch").toLowerCase();
 
@@ -897,7 +979,10 @@ export class TunnelDO {
     const poolTtl = Number.parseInt(env.ORIGIN_POOL_TTL_MS, 10);
     const poolDemand = Number.parseInt(env.ORIGIN_POOL_DEMAND_MS, 10);
 
-    this.poolSize = Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 4 ? poolSize : 0;
+    // On by default (2). ORIGIN_POOL=0 turns it off.
+    this.poolSize = Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 4 ? poolSize : 2;
+    this.poolDisabledUntil = 0; // the guard switches the pool off for a while
+    this.poolOutcomes = []; // last 20 pooled hand-outs: 1 = failed right away, 0 = worked
     this.poolTtlMs = Number.isInteger(poolTtl) && poolTtl >= 200 ? poolTtl : 2500;
     this.poolDemandMs = Number.isInteger(poolDemand) && poolDemand >= 500 ? poolDemand : 15000;
     this.pool = []; // { origin, born }, idle sockets waiting for a stream
@@ -918,6 +1003,13 @@ export class TunnelDO {
     this.dialHist = new Array(HIST_LABELS.length).fill(0);
     this.started = Date.now();
     this.event("Durable Object started");
+
+
+    this.colo = "";
+    this.coloCountry = "";
+    this.coloProbeMs = 0;
+
+    if (env.DETECT_COLO !== "0") this.state.waitUntil(this.detectColo());
 
     this.stats = {
       tunnelMessagesIn: 0,
@@ -953,10 +1045,15 @@ export class TunnelDO {
       poolExpired: 0,
       poolDiedIdle: 0,
       poolUnsolicited: 0,
+      poolBad: 0,
+      poolDisabled: 0,
       upWindowFramesOut: 0,
       upDeferrals: 0,
       upBufferedPeak: 0,
       tunnelDrops: 0,
+      schedPaced: 0, // times the socket was full and frames had to wait
+      schedCapFlushes: 0, // times the bulk queue hit its cap and was sent at once
+      schedPeakBytes: 0,
     };
   }
 
@@ -966,6 +1063,26 @@ export class TunnelDO {
     this.events.push(`${stamp} ${message}`);
 
     if (this.events.length > 60) this.events.shift();
+  }
+
+  // Where does this Durable Object run? (Cloudflare's own trace endpoint.)
+  async detectColo() {
+    const started = Date.now();
+
+    try {
+      const response = await fetch("https://www.cloudflare.com/cdn-cgi/trace", {
+        signal: AbortSignal.timeout(4000),
+      });
+      const text = await response.text();
+      const pick = (key) => (new RegExp(`^${key}=(.*)$`, "m").exec(text) || [])[1] || "";
+
+      this.colo = pick("colo");
+      this.coloCountry = pick("loc");
+      this.coloProbeMs = Date.now() - started;
+      this.event(`running in Cloudflare colo ${this.colo || "?"} (${this.coloCountry || "?"})`);
+    } catch {
+      this.colo = "unknown";
+    }
   }
 
   connectedCount() {
@@ -987,7 +1104,7 @@ export class TunnelDO {
 
       return prettyJson(
         {
-          version: "2r6",
+          version: "2r7",
           startedAt: new Date(this.started).toISOString(),
           originMode: this.originMode,
           socketDisabledForMs: Math.max(0, this.socketDisabledUntil - now),
@@ -1006,7 +1123,27 @@ export class TunnelDO {
           pending: [...this.streams.values()].filter((s) => !s.ws).length,
           dialsInFlight: this.inflight,
           uploadCreditHeldBack: this.upDeferred.size,
-          originPool: { size: this.poolSize, idleNow: this.pool.length, ttlMs: this.poolTtlMs },
+          scheduler: {
+            queuedKB: Math.round(this.schedBytes / 1024),
+            urgentFrames: this.slots.reduce((a, sl) => a + sl.hiQ.length, 0),
+            bulkFrames: this.slots.reduce((a, sl) => a + sl.loQ.length, 0),
+            capKB: SCHED_CAP / 1024,
+            paceKB: PACE_BYTES / 1024,
+          },
+          location: {
+            colo: this.colo,
+            country: this.coloCountry,
+            probeMs: this.coloProbeMs,
+            doName: this.env.DO_NAME,
+            locationHint: this.env.DO_LOCATION_HINT || "(none: created near its first caller)",
+            tip: "if rttMinMs on the Go relay's /health is high, try DO_LOCATION_HINT=me (or eeur / weur) with a NEW DO_NAME",
+          },
+          originPool: {
+            size: this.poolSize,
+            idleNow: this.pool.length,
+            ttlMs: this.poolTtlMs,
+            disabledForMs: Math.max(0, this.poolDisabledUntil - now),
+          },
           backlogBytes: this.backlogBytes,
           dialTime: Object.fromEntries(
             HIST_LABELS.map((label, i) => [label, this.dialHist[i]])
@@ -1269,6 +1406,7 @@ export class TunnelDO {
     );
     slot.ws = null;
     closeSocket(ws);
+    this.discardQueued(slot);
 
     // Only the streams riding on this tunnel die; the others keep running.
     for (const [id, stream] of [...this.streams]) {
@@ -1283,27 +1421,113 @@ export class TunnelDO {
     this.scheduleReconnect(slot);
   }
 
-  sendOn(slot, type, id, payload) {
+  // Queue one frame for Go. Urgent frames (control frames, the first bytes of a
+  // stream) are written before bulk ones; see pump(). `stream` is only needed
+  // for a CLOSE sent after the stream was removed from this.streams.
+  sendOn(slot, type, id, payload, stream) {
     const ws = slot.ws;
 
     if (!ws || ws.readyState !== 1) return false;
 
-    try {
-      ws.send(encodeFrame(type, id, payload));
-      this.stats.tunnelMessagesOut++;
+    const frame = encodeFrame(type, id, payload);
+    const info = stream || (id ? this.streams.get(id) : null);
 
-      // Recorded for /health only. (It used to drop the whole tunnel when
-      // large, which could kill every stream during one big download.)
-      const buffered = ws.bufferedAmount;
+    let high = true;
 
-      if (typeof buffered === "number" && buffered > this.stats.tunnelBufferedPeak) {
-        this.stats.tunnelBufferedPeak = buffered;
+    if (type === DATA && info) {
+      info.downSent += payload.byteLength;
+      high = info.downSent <= YOUNG_DOWN_BYTES;
+      info.lastDownHigh = high;
+    } else if (type === CLOSE && info) {
+      // A CLOSE must not overtake the stream's own bulk data.
+      high = info.lastDownHigh !== false;
+    }
+
+    if (high) {
+      slot.hiQ.push(frame);
+    } else {
+      // Bounded memory: past the cap the whole bulk queue is sent at once
+      // (order kept), which is how big downloads were always handled.
+      if (this.schedBytes + frame.byteLength > SCHED_CAP) {
+        this.stats.schedCapFlushes++;
+        this.drainSlot(slot, true);
       }
 
-      return true;
-    } catch {
-      this.dropSlot(slot, ws, "send failed");
-      return false;
+      slot.loQ.push(frame);
+    }
+
+    this.schedBytes += frame.byteLength;
+
+    if (this.schedBytes > this.stats.schedPeakBytes) {
+      this.stats.schedPeakBytes = this.schedBytes;
+    }
+
+    this.pump(slot);
+
+    return true;
+  }
+
+  // Write queued frames while the socket's own buffer is shallow. Urgent first.
+  pump(slot) {
+    this.drainSlot(slot, false);
+  }
+
+  drainSlot(slot, force) {
+    const ws = slot.ws;
+
+    if (!ws) {
+      this.discardQueued(slot);
+      return;
+    }
+
+    while (slot.hiQ.length > 0 || slot.loQ.length > 0) {
+      if (!force) {
+        const buffered = ws.bufferedAmount;
+
+        if (typeof buffered === "number" && buffered >= PACE_BYTES) {
+          this.stats.schedPaced++;
+          this.schedulePump(slot);
+          return;
+        }
+      }
+
+      const frame = slot.hiQ.length > 0 ? slot.hiQ.shift() : slot.loQ.shift();
+
+      this.schedBytes -= frame.byteLength;
+
+      try {
+        ws.send(frame);
+        this.stats.tunnelMessagesOut++;
+      } catch {
+        this.dropSlot(slot, ws, "send failed");
+        return;
+      }
+    }
+
+    const buffered = ws.bufferedAmount;
+
+    if (typeof buffered === "number" && buffered > this.stats.tunnelBufferedPeak) {
+      this.stats.tunnelBufferedPeak = buffered;
+    }
+  }
+
+  schedulePump(slot) {
+    if (slot.pumpTimer !== null) return;
+
+    slot.pumpTimer = setTimeout(() => {
+      slot.pumpTimer = null;
+      this.pump(slot);
+    }, PACE_MS);
+  }
+
+  discardQueued(slot) {
+    for (const queue of [slot.hiQ, slot.loQ]) {
+      while (queue.length > 0) this.schedBytes -= queue.shift().byteLength;
+    }
+
+    if (slot.pumpTimer !== null) {
+      clearTimeout(slot.pumpTimer);
+      slot.pumpTimer = null;
     }
   }
 
@@ -1437,9 +1661,42 @@ export class TunnelDO {
 
   // ---- warm pool (opt-in) ----
 
+  poolActive() {
+    return this.poolSize > 0 && Date.now() >= this.poolDisabledUntil;
+  }
+
+  // Self-protection: the pool must never make things worse. If the origin keeps
+  // closing idle sockets, or pooled sockets keep failing right after they were
+  // handed out, switch it off for 10 minutes (and say so in /health).
+  poolOutcome(bad) {
+    this.poolOutcomes.push(bad ? 1 : 0);
+
+    if (this.poolOutcomes.length > 20) this.poolOutcomes.shift();
+
+    if (bad) this.stats.poolBad = (this.stats.poolBad || 0) + 1;
+
+    const failures = this.poolOutcomes.reduce((a, b) => a + b, 0);
+
+    if (failures >= 3) this.disablePool(`${failures} of the last ${this.poolOutcomes.length} pooled sockets failed right after use`);
+  }
+
+  disablePool(reason) {
+    if (!this.poolActive()) return;
+
+    this.poolDisabledUntil = Date.now() + 10 * 60 * 1000;
+    this.poolOutcomes = [];
+    this.stats.poolDisabled = (this.stats.poolDisabled || 0) + 1;
+    this.event(`origin pool switched off for 10 minutes: ${reason}`);
+
+    for (const entry of [...this.pool]) entry.origin.close();
+    this.pool = [];
+  }
+
   // A fresh idle socket, or null. Newest first; dead or old ones are dropped.
   takePooled() {
     const now = Date.now();
+
+    if (!this.poolActive()) return null;
 
     while (this.pool.length) {
       const entry = this.pool.pop();
@@ -1447,6 +1704,7 @@ export class TunnelDO {
       if (entry.origin.readyState === 1 && now - entry.born < this.poolTtlMs) {
         entry.origin.onMessage = null;
         entry.origin.onClose = null;
+        entry.origin.pooled = true;
         return entry.origin;
       }
 
@@ -1466,7 +1724,7 @@ export class TunnelDO {
   // Keeps poolSize idle sockets ready, but only while streams are being
   // opened: an idle tunnel makes no extra connections.
   refillPool() {
-    if (!this.poolSize || this.connectedCount() === 0) return;
+    if (!this.poolActive() || this.connectedCount() === 0) return;
     if (Date.now() - this.lastOpenAt > this.poolDemandMs) return;
 
     const want = this.poolSize - this.pool.length - this.poolWarming;
@@ -1485,6 +1743,13 @@ export class TunnelDO {
       this.stats.poolDials++;
 
       const origin = await this.dialOnce("fetch", controller.signal);
+
+      // The pool was switched off while this socket was being dialed.
+      if (!this.poolActive()) {
+        origin.discard();
+        return;
+      }
+
       const entry = { origin, born: Date.now() };
 
       // Idle sockets must not talk, and a close while idle takes them out.
@@ -1497,6 +1762,11 @@ export class TunnelDO {
       origin.onClose = () => {
         this.stats.poolDiedIdle++;
         this.poolRemove(entry);
+
+        // Most idle sockets dying before use: this origin does not tolerate them.
+        if (this.stats.poolDials >= 10 && this.stats.poolDiedIdle / this.stats.poolDials > 0.4) {
+          this.disablePool(`${this.stats.poolDiedIdle} of ${this.stats.poolDials} idle sockets were closed by the origin`);
+        }
       };
 
       origin.start(); // so close events are delivered while idle
@@ -1510,7 +1780,7 @@ export class TunnelDO {
   }
 
   startPoolTimer() {
-    if (this.poolTimer !== null || !this.poolSize) return;
+    if (this.poolTimer !== null || this.poolSize === 0) return;
 
     this.poolTimer = setInterval(() => {
       const now = Date.now();
@@ -1542,7 +1812,7 @@ export class TunnelDO {
   // yet); a fast failure starts the next attempt immediately. The first
   // attempt to connect wins and the rest are cancelled or closed.
   dialOrigin(stream) {
-    if (this.poolSize) {
+    if (this.poolActive()) {
       const pooled = this.takePooled();
 
       if (pooled) {
@@ -1679,6 +1949,8 @@ export class TunnelDO {
       outHead: 0,
       outBytes: 0,
       upOwed: 0, // upload bytes handed to the origin, not yet credited to Go
+      downSent: 0, // bytes of this stream handed to the scheduler so far
+      lastDownHigh: true, // priority class of the stream's last DATA frame
     };
 
     this.streams.set(id, stream);
@@ -1715,11 +1987,18 @@ export class TunnelDO {
     this.observeDial(Date.now() - stream.opened);
 
     stream.ws = origin;
+    stream.pooledAt = origin.pooled ? Date.now() : 0;
+    stream.gotDown = false;
 
     origin.onMessage = (data) => {
       if (this.streams.get(id) !== stream || slot.ws !== tunnel) return;
 
       this.stats.originMessagesIn++;
+
+      if (!stream.gotDown) {
+        stream.gotDown = true;
+        if (stream.pooledAt) this.poolOutcome(false);
+      }
 
       let bytes;
 
@@ -1742,6 +2021,13 @@ export class TunnelDO {
 
     origin.onClose = () => {
       if (this.streams.get(id) === stream) {
+        // The origin closed a pooled socket right after we used it, before it
+        // sent anything: the pool handed out a dead socket.
+        if (stream.pooledAt && !stream.gotDown && Date.now() - stream.pooledAt < 1500) {
+          stream.pooledAt = 0;
+          this.poolOutcome(true);
+        }
+
         this.closeStream(id, true);
       }
     };
@@ -1960,7 +2246,7 @@ export class TunnelDO {
     this.stats.closes++;
 
     if (notify) {
-      this.sendOn(stream.slot, CLOSE, id);
+      this.sendOn(stream.slot, CLOSE, id, undefined, stream);
     }
   }
 }
