@@ -1,4 +1,23 @@
-// Protocol v2 frames, tunnel handshake v5.  (Worker revision 7)
+// Protocol v2 frames, tunnel handshake v6.  (Worker revision 8)
+//
+// Revision 8 - XHTTP (packet-up) origin leg + speed fixes:
+//  - Streams now arrive with a transport kind in the OPEN frame (1 = WS,
+//    2 = XHTTP). WS streams dial ORIGIN_URL exactly as before. XHTTP streams
+//    dial ORIGIN_XHTTP_URL (default: ORIGIN_URL) with a packet-up client
+//    (XhttpOrigin below): a long download GET {path}/{session} plus upload
+//    POSTs {path}/{session}/{seq}. That origin leg needs HTTP/2 (ALPN h2) -
+//    Workers fetch negotiates h2 to origins that offer it - and the default
+//    Xray layout (session/seq in the path, upload data in the POST body,
+//    Referer x_padding). Knobs: XHTTP_MAX_POST_BYTES (default 1000000, the
+//    Xray default the origin enforces), XHTTP_POST_CONCURRENCY (8),
+//    XHTTP_PADDING_MIN/MAX (100/1000 - mirror a custom origin range here).
+//    The Go relay terminates the same packet-up shape from the phone on its
+//    own PUBLIC_XHTTP_PATH, so WS and XHTTP client links coexist; move
+//    either path in either config independently.
+//  - Upload credit tail flush: bytes owed below UP_GRANT_MIN are now granted
+//    after a short timer instead of waiting for more upload data that may
+//    never come (a small last fragment could stall a big upload).
+//  - UP_GRANT_MIN 64 KB -> 16 KB; scheduler PACE_MS 4 -> 2.
 //
 // Revision 7 - your Instagram benchmark (comment GIFs / images):
 //  - DO_LOCATION_HINT / DO_NAME: choose where the Durable Object runs. Every
@@ -100,7 +119,7 @@ const INITIAL_WINDOW = 512 * 1024;
 // Upload flow control (user -> origin). Credit goes back to Go in blocks of at
 // least UP_GRANT_MIN; while the origin socket holds more than UP_LOW_WATER
 // unsent bytes the credit is held back and re-checked every UP_POLL_MS.
-const UP_GRANT_MIN = 64 * 1024;
+const UP_GRANT_MIN = 16 * 1024;
 const UP_LOW_WATER = 512 * 1024;
 const UP_POLL_MS = 25;
 const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
@@ -108,12 +127,12 @@ const MAX_TOTAL_BACKLOG = 40 * 1024 * 1024;
 
 // Outbound priority scheduler (Worker -> Go).
 const PACE_BYTES = 128 * 1024; // keep at most this much in the socket's own buffer
-const PACE_MS = 4; // how often to look again while the socket is full
+const PACE_MS = 2; // how often to look again while the socket is full
 const YOUNG_DOWN_BYTES = 512 * 1024; // the first bytes of a stream are high priority
 const SCHED_CAP = 24 * 1024 * 1024; // bulk frames held here at most; beyond it they go out at once
 
 // Tunnels. Override with the TUNNELS variable (1-6).
-const TUNNEL_VERSION = "5";
+const TUNNEL_VERSION = "6";
 const DEFAULT_TUNNELS = 4;
 const MAX_TUNNELS = 6;
 
@@ -133,6 +152,14 @@ const DEAD_AFTER_MS = 45000;
 
 const HIST_BOUNDS = [250, 500, 1000, 2000, 4000, 8000];
 const HIST_LABELS = ["<250ms", "<500ms", "<1s", "<2s", "<4s", "<8s", ">=8s"];
+
+function clampIntEnv(value, min, max, def) {
+  const n = Number.parseInt(value, 10);
+
+  if (!Number.isInteger(n)) return def;
+
+  return Math.min(max, Math.max(min, n));
+}
 
 export function encodeFrame(type, id, payload = new Uint8Array(0)) {
   const bytes = new Uint8Array(9 + payload.byteLength);
@@ -174,6 +201,8 @@ export function decodeFrame(data) {
       if (id === 0) return null;
       break;
     case OPEN:
+      if (length > 1 || id === 0) return null; // v6: optional transport byte
+      break;
     case CLOSE:
     case READY:
       if (length !== 0 || id === 0) return null;
@@ -840,6 +869,360 @@ export async function openRawOrigin(connect, originURL, connectHost, signal) {
 }
 
 
+// ------------------------------------------------------------ XHTTP origin
+//
+// A packet-up XHTTP client for the origin, implementing the same adapter
+// interface as FetchOrigin/RawOrigin:
+//
+//   download: GET  {base}/{sessionId}         long-lived streaming response
+//   upload:   POST {base}/{sessionId}/{seq}   one packet per POST, seq from 0
+//
+// {base} is the ORIGIN_XHTTP_URL path normalised to a trailing slash
+// (exactly Xray's GetNormalizedPath for path placement); the URL query of
+// ORIGIN_XHTTP_URL is kept on every request. Every request carries the
+// x_padding camouflage Xray clients send - as a Referer header (the normal
+// place) and, with the same value, as a fallback URL query parameter in
+// case a middlebox strips Referer (Xray's hub accepts either). Its length
+// is random in [padMin, padMax] (default 100-1000, the Xray default range
+// the origin validates against; mirror a custom origin range with
+// XHTTP_PADDING_MIN/MAX).
+//
+// Uploads are queued and POSTed with limited concurrency. Packets get seq
+// numbers in launch order; POSTs may complete out of order and the origin
+// resequences them (its reorder buffer holds 30 packets by default, well
+// above POST_CONCURRENCY). Consecutive queued packets are coalesced into
+// one POST of up to maxPostBytes (default 1,000,000 = Xray's default
+// scMaxEachPostBytes; the origin rejects larger packets with HTTP 413).
+//
+// Upload credit back to Go is returned only when a POST completes with
+// HTTP 200 - the moment the origin has accepted those bytes - via
+// onUploadAck. That is the backpressure signal: Go's upload window then
+// bounds how much can pile up here. buffered() likewise reports queued +
+// in-flight POST bytes, which the credit deferral logic polls.
+//
+// pause()/resume() stop/start reading the download response, applying
+// HTTP/2 flow-control backpressure to the origin, so this transport claims
+// supportsBackpressure. It cannot use the warm origin pool: a pre-opened
+// download GET belongs to a session that would sit bound-but-idle at the
+// origin, and XHTTP dials are one GET plus the first POSTs anyway.
+
+export class XhttpOrigin {
+  constructor({
+    controller,
+    sessionId,
+    originStr,
+    basePath,
+    search,
+    maxPostBytes,
+    postConcurrency,
+    padMin,
+    padMax,
+  }) {
+    this.kind = "xhttp";
+    this.supportsBackpressure = true;
+    this.controller = controller;
+    this.sessionId = sessionId;
+    this.originStr = originStr; // e.g. https://geek.l73.ir
+    this.basePath = basePath; // normalised, trailing slash
+    this.search = search || ""; // ORIGIN_XHTTP_URL query, kept verbatim
+    this.maxPostBytes = maxPostBytes;
+    this.postConcurrency = postConcurrency;
+    this.padMin = padMin;
+    this.padMax = padMax;
+
+    this.reader = null;
+    this.readyState = 1;
+    this.closed = false;
+    this.started = false;
+    this.paused = false;
+    this.resumeWaiter = null;
+    this.closeFired = false;
+
+    this.queue = new FrameQueue(); // upload packets waiting for a POST slot
+    this.queuedBytes = 0;
+    this.inflightPosts = 0;
+    this.inflightBytes = 0;
+    this.seq = 0;
+
+    this.onMessage = null;
+    this.onClose = null;
+    this.onUploadAck = null; // (bytes) => void, per completed POST
+    this.onPostResult = null; // (ok, bytes) => void, stats hook
+    this.lastError = "";
+  }
+
+  makePad() {
+    const n = this.padMin + Math.floor(Math.random() * (this.padMax - this.padMin + 1));
+    return "X".repeat(n);
+  }
+
+  // { url, referer } for a request to {base}/{session}{suffix}.
+  requestTarget(suffix) {
+    const pad = this.makePad();
+    const joiner = this.search ? "&" : "?";
+    const url = `${this.originStr}${this.basePath}${this.sessionId}${suffix}${this.search}${joiner}x_padding=${pad}`;
+    const referer = `${this.originStr}${this.basePath}?x_padding=${pad}`;
+
+    return { url, referer };
+  }
+
+  buffered() {
+    return this.queuedBytes + this.inflightBytes;
+  }
+
+  start() {
+    if (this.started || this.closed) return;
+
+    this.started = true;
+    this.readLoop();
+  }
+
+  pause() {
+    this.paused = true;
+  }
+
+  resume() {
+    if (!this.paused) return;
+
+    this.paused = false;
+
+    if (this.resumeWaiter) {
+      const wake = this.resumeWaiter;
+      this.resumeWaiter = null;
+      wake();
+    }
+  }
+
+  async readLoop() {
+    try {
+      while (!this.closed) {
+        while (this.paused && !this.closed) {
+          await new Promise((resolve) => {
+            this.resumeWaiter = resolve;
+          });
+        }
+
+        if (this.closed) break;
+
+        const { value, done } = await this.reader.read();
+
+        if (done) break;
+
+        if (value && value.byteLength && this.onMessage) this.onMessage(value);
+      }
+    } catch {
+      // Aborted by close(), or the response stream failed.
+    } finally {
+      this.terminate(true);
+    }
+  }
+
+  send(bytes) {
+    if (this.closed) throw new Error("origin closed");
+
+    const max = this.maxPostBytes;
+
+    for (let off = 0; off < bytes.byteLength; off += max) {
+      const slice = bytes.subarray(off, Math.min(off + max, bytes.byteLength));
+
+      this.queue.push(slice);
+      this.queuedBytes += slice.byteLength;
+    }
+
+    this.pumpPosts();
+  }
+
+  pumpPosts() {
+    if (this.closed) return;
+
+    while (this.inflightPosts < this.postConcurrency && this.queue.length > 0) {
+      // Coalesce whatever is already queued into one POST (no waiting for
+      // more data, so small requests are never delayed by this).
+      const parts = [];
+      let total = 0;
+
+      for (let i = this.queue.head; i < this.queue.items.length && total < this.maxPostBytes; i++) {
+        const item = this.queue.items[i];
+
+        if (total > 0 && total + item.byteLength > this.maxPostBytes) break;
+
+        parts.push(item);
+        total += item.byteLength;
+      }
+
+      for (let i = 0; i < parts.length; i++) this.queue.shift();
+
+      this.queuedBytes -= total;
+
+      const body = parts.length === 1 ? parts[0] : concatBytes(parts, total);
+      const seq = this.seq++;
+
+      this.inflightPosts++;
+      this.inflightBytes += total;
+
+      this.launchPost(body, total, seq);
+    }
+  }
+
+  async launchPost(body, total, seq) {
+    let failed = null;
+
+    try {
+      const { url, referer } = this.requestTarget(`/${seq}`);
+
+      const response = await fetch(url, {
+        method: "POST",
+        body,
+        headers: { Referer: referer },
+        redirect: "manual",
+        signal: this.controller.signal,
+      });
+
+      const status = response.status;
+
+      await discard(response);
+
+      if (status !== 200) throw new Error(`Origin XHTTP upload returned HTTP ${status}`);
+    } catch (error) {
+      failed = error;
+    }
+
+    this.inflightPosts--;
+    this.inflightBytes -= total;
+
+    if (this.closed) return;
+
+    if (failed) {
+      this.lastError = String(failed?.message || failed);
+
+      if (this.onPostResult) this.onPostResult(false, total);
+
+      this.terminate(true);
+      return;
+    }
+
+    if (this.onPostResult) this.onPostResult(true, total);
+
+    // The origin has accepted these bytes: hand the credit back to Go.
+    if (this.onUploadAck) this.onUploadAck(total);
+
+    this.pumpPosts();
+  }
+
+  close() {
+    this.terminate(true);
+  }
+
+  discard() {
+    this.terminate(false);
+  }
+
+  terminate(fireCallback = true) {
+    if (this.closed) return;
+
+    this.closed = true;
+    this.readyState = 3;
+
+    try {
+      this.controller.abort();
+    } catch {
+      // Already aborted.
+    }
+
+    if (this.reader) {
+      try {
+        Promise.resolve(this.reader.cancel()).catch(() => {});
+      } catch {
+        // Already released.
+      }
+    }
+
+    if (this.resumeWaiter) {
+      const wake = this.resumeWaiter;
+      this.resumeWaiter = null;
+      wake();
+    }
+
+    if (fireCallback && this.onClose && !this.closeFired) {
+      this.closeFired = true;
+      this.onClose();
+    }
+  }
+}
+
+// Opens the download side of a packet-up session and resolves once the
+// origin has answered HTTP 200 (the XHTTP equivalent of a WS 101). The
+// returned origin is not started yet; start() begins delivering download
+// chunks, and send() may be called from then on.
+export async function openXhttpOrigin(originURL, opts, signal) {
+  const url = new URL(originURL);
+
+  if (url.protocol !== "https:") {
+    throw new Error("XHTTP origin must be an HTTPS URL");
+  }
+
+  let basePath = url.pathname || "/";
+
+  if (!basePath.endsWith("/")) basePath += "/";
+
+  const controller = new AbortController();
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+  }
+
+  const origin = new XhttpOrigin({
+    controller,
+    sessionId: crypto.randomUUID(),
+    originStr: url.origin,
+    basePath,
+    search: url.search,
+    maxPostBytes: opts.maxPostBytes,
+    postConcurrency: opts.postConcurrency,
+    padMin: opts.padMin,
+    padMax: opts.padMax,
+  });
+
+  try {
+    const { url: downloadURL, referer } = origin.requestTarget("");
+
+    const response = await fetch(downloadURL, {
+      headers: { Referer: referer },
+      redirect: "manual",
+      signal: controller.signal,
+    });
+
+    if (response.status !== 200) {
+      await discard(response);
+      throw new Error(`Origin XHTTP download returned HTTP ${response.status}`);
+    }
+
+    if (!response.body) throw new Error("Origin XHTTP download has no body to stream");
+
+    origin.reader = response.body.getReader();
+
+    return origin;
+  } catch (error) {
+    origin.discard();
+    throw error;
+  }
+}
+
+
+function describeOrigin(raw) {
+  try {
+    const u = new URL(raw);
+
+    return u.origin + u.pathname;
+  } catch {
+    return "(invalid URL)";
+  }
+}
+
 function prettyJson(body, init = {}) {
   return new Response(JSON.stringify(body, null, 2), {
     ...init,
@@ -943,6 +1326,9 @@ export class TunnelDO {
       TUNNEL_SECRET: env.TUNNEL_SECRET || DEFAULT_SECRET,
       TUNNEL_URL: env.TUNNEL_URL || DEFAULT_TUNNEL_URL,
       ORIGIN_URL: env.ORIGIN_URL || DEFAULT_ORIGIN_URL,
+      // Packet-up XHTTP origin. Defaults to the WS origin (same host/path),
+      // but is deliberately separate so the two paths can diverge.
+      ORIGIN_XHTTP_URL: env.ORIGIN_XHTTP_URL || env.ORIGIN_URL || DEFAULT_ORIGIN_URL,
       ORIGIN_CONNECT_HOST: env.ORIGIN_CONNECT_HOST || "",
       DO_NAME: env.DO_NAME || "main",
       DO_LOCATION_HINT: env.DO_LOCATION_HINT || "",
@@ -992,6 +1378,12 @@ export class TunnelDO {
     this.socketDisabledUntil = 0; // auto mode: pause socket dials after repeated failures
     this.socketFailStreak = 0;
 
+    // Packet-up XHTTP origin client tunables (see XhttpOrigin).
+    this.xhttpMaxPostBytes = clampIntEnv(env.XHTTP_MAX_POST_BYTES, 4096, 4 * 1024 * 1024, 1000000);
+    this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 32, 8);
+    this.xhttpPadMin = clampIntEnv(env.XHTTP_PADDING_MIN, 1, 8000, 100);
+    this.xhttpPadMax = clampIntEnv(env.XHTTP_PADDING_MAX, this.xhttpPadMin, 8000, 1000);
+
     this.streams = new Map(); // id -> stream (each pinned to one slot)
     this.heartbeat = null;
     this.alarmAt = 0;
@@ -1035,7 +1427,11 @@ export class TunnelDO {
       fetchDials: 0,
       socketDials: 0,
       socketDialFailures: 0,
-      dialWinsByMode: { fetch: 0, socket: 0 },
+      dialWinsByMode: { fetch: 0, socket: 0, xhttp: 0 },
+      xhttpDials: 0,
+      xhttpPosts: 0,
+      xhttpPostBytes: 0,
+      xhttpPostFailures: 0,
       tunnelBufferedPeak: 0,
       originBufferedPeak: 0,
       poolHits: 0,
@@ -1095,16 +1491,18 @@ export class TunnelDO {
     if (path === "/health") {
       const now = Date.now();
       const perSlot = new Map();
+      const perTransport = { ws: 0, xhttp: 0 };
 
       for (const stream of this.streams.values()) {
         perSlot.set(stream.slot.index, (perSlot.get(stream.slot.index) || 0) + 1);
+        perTransport[stream.transport === "xhttp" ? "xhttp" : "ws"]++;
       }
 
       const connected = this.connectedCount();
 
       return prettyJson(
         {
-          version: "2r7",
+          version: "2r8",
           startedAt: new Date(this.started).toISOString(),
           originMode: this.originMode,
           socketDisabledForMs: Math.max(0, this.socketDisabledUntil - now),
@@ -1120,6 +1518,15 @@ export class TunnelDO {
             lastDrop: s.lastDrop,
           })),
           streams: this.streams.size,
+          streamsByTransport: perTransport,
+          origins: {
+            ws: describeOrigin(this.env.ORIGIN_URL),
+            xhttpPacketUp: describeOrigin(this.env.ORIGIN_XHTTP_URL),
+            xhttpMaxPostBytes: this.xhttpMaxPostBytes,
+            xhttpPostConcurrency: this.xhttpPostConcurrency,
+            xhttpPadding: `${this.xhttpPadMin}-${this.xhttpPadMax}`,
+            note: "xhttp streams need HTTP/2 (ALPN h2) to the origin; padding range must fit the origin's xPaddingBytes",
+          },
           pending: [...this.streams.values()].filter((s) => !s.ws).length,
           dialsInFlight: this.inflight,
           uploadCreditHeldBack: this.upDeferred.size,
@@ -1202,9 +1609,10 @@ export class TunnelDO {
 
       const tunnelURL = new URL(this.env.TUNNEL_URL);
       const originURL = new URL(this.env.ORIGIN_URL);
+      const xhttpOriginURL = new URL(this.env.ORIGIN_XHTTP_URL);
 
       if (
-        [tunnelURL, originURL].some(
+        [tunnelURL, originURL, xhttpOriginURL].some(
           (url) =>
             url.protocol !== "https:" ||
             url.username ||
@@ -1533,9 +1941,14 @@ export class TunnelDO {
 
   handleFrame(slot, { type, id, payload }) {
     switch (type) {
-      case OPEN:
-        this.openStream(id, slot);
+      case OPEN: {
+        // v6: payload is one transport byte (1 = ws, 2 = xhttp packet-up).
+        // Empty payload (v5 and older Go) means ws.
+        const transport = payload.byteLength && payload[0] === 2 ? "xhttp" : "ws";
+
+        this.openStream(id, slot, transport);
         break;
+      }
 
       case DATA: {
         const stream = this.streams.get(id);
@@ -1550,7 +1963,9 @@ export class TunnelDO {
             stream.pendingBytes += payload.byteLength;
           }
         } else if (this.writeOrigin(id, stream, payload)) {
-          this.noteUploaded(id, stream, payload.byteLength);
+          // XHTTP packets are credited by XhttpOrigin when their POST
+          // completes (onUploadAck), not when they are queued here.
+          if (!stream.creditOnAck) this.noteUploaded(id, stream, payload.byteLength);
         }
 
         break;
@@ -1601,8 +2016,9 @@ export class TunnelDO {
 
   // ---------------------------------------------------------------- origin
 
-  // Which way attempt number `attemptNo` should dial.
-  pickMode(attemptNo) {
+  // Which way attempt number `attemptNo` of this stream should dial.
+  pickMode(attemptNo, stream) {
+    if (stream?.transport === "xhttp") return "xhttp";
     if (this.originMode === "fetch") return "fetch";
     if (this.originMode === "socket") return "socket";
 
@@ -1629,7 +2045,33 @@ export class TunnelDO {
     }
   }
 
-  async dialOnce(mode, signal) {
+  async dialOnce(mode, signal, stream) {
+    if (mode === "xhttp") {
+      this.stats.xhttpDials++;
+
+      const origin = await openXhttpOrigin(
+        this.env.ORIGIN_XHTTP_URL,
+        {
+          maxPostBytes: this.xhttpMaxPostBytes,
+          postConcurrency: this.xhttpPostConcurrency,
+          padMin: this.xhttpPadMin,
+          padMax: this.xhttpPadMax,
+        },
+        signal
+      );
+
+      origin.onPostResult = (ok, bytes) => {
+        if (ok) {
+          this.stats.xhttpPosts++;
+          this.stats.xhttpPostBytes += bytes;
+        } else {
+          this.stats.xhttpPostFailures++;
+        }
+      };
+
+      return origin;
+    }
+
     if (mode === "socket") {
       this.stats.socketDials++;
 
@@ -1742,7 +2184,7 @@ export class TunnelDO {
     try {
       this.stats.poolDials++;
 
-      const origin = await this.dialOnce("fetch", controller.signal);
+      const origin = await this.dialOnce("fetch", controller.signal, null);
 
       // The pool was switched off while this socket was being dialed.
       if (!this.poolActive()) {
@@ -1812,7 +2254,8 @@ export class TunnelDO {
   // yet); a fast failure starts the next attempt immediately. The first
   // attempt to connect wins and the rest are cancelled or closed.
   dialOrigin(stream) {
-    if (this.poolActive()) {
+    // The pool holds pre-opened WS sockets; XHTTP sessions cannot be pooled.
+    if (stream.transport !== "xhttp" && this.poolActive()) {
       const pooled = this.takePooled();
 
       if (pooled) {
@@ -1858,7 +2301,7 @@ export class TunnelDO {
 
         started++;
         const attemptNo = started;
-        const mode = this.pickMode(attemptNo);
+        const mode = this.pickMode(attemptNo, stream);
 
         if (attemptNo > 1) this.stats.hedgedDials++;
 
@@ -1879,7 +2322,7 @@ export class TunnelDO {
 
         (async () => {
           try {
-            const origin = await this.dialOnce(mode, attempt.controller.signal);
+            const origin = await this.dialOnce(mode, attempt.controller.signal, stream);
 
             end();
 
@@ -1927,7 +2370,7 @@ export class TunnelDO {
     this.dialHist[i]++;
   }
 
-  openStream(id, slot) {
+  openStream(id, slot, transport = "ws") {
     if (this.streams.has(id)) return;
 
     if (this.streams.size >= MAX_STREAMS || !slot.ws) {
@@ -1937,6 +2380,7 @@ export class TunnelDO {
 
     const stream = {
       slot,
+      transport, // "ws" (ORIGIN_URL) or "xhttp" (packet-up ORIGIN_XHTTP_URL)
       tunnel: slot.ws,
       ws: null, // the origin connection once dialed
       bp: false, // true when the origin supports real backpressure
@@ -1949,6 +2393,8 @@ export class TunnelDO {
       outHead: 0,
       outBytes: 0,
       upOwed: 0, // upload bytes handed to the origin, not yet credited to Go
+      upFlushTimer: null, // pending tail-flush of small upOwed (see noteUploaded)
+      creditOnAck: false, // xhttp: credit arrives via onUploadAck (POST done)
       downSent: 0, // bytes of this stream handed to the scheduler so far
       lastDownHigh: true, // priority class of the stream's last DATA frame
     };
@@ -1989,6 +2435,13 @@ export class TunnelDO {
     stream.ws = origin;
     stream.pooledAt = origin.pooled ? Date.now() : 0;
     stream.gotDown = false;
+
+    if (origin.kind === "xhttp") {
+      stream.creditOnAck = true;
+      origin.onUploadAck = (n) => {
+        if (this.streams.get(id) === stream) this.noteUploaded(id, stream, n);
+      };
+    }
 
     origin.onMessage = (data) => {
       if (this.streams.get(id) !== stream || slot.ws !== tunnel) return;
@@ -2057,7 +2510,7 @@ export class TunnelDO {
     stream.pending = [];
     stream.pendingBytes = 0;
 
-    if (flushed > 0) this.noteUploaded(id, stream, flushed);
+    if (flushed > 0 && !stream.creditOnAck) this.noteUploaded(id, stream, flushed);
   }
 
   // ---- upload credit (user -> origin) ----
@@ -2067,6 +2520,17 @@ export class TunnelDO {
   noteUploaded(id, stream, bytes) {
     stream.upOwed += bytes;
     this.grantUp(id, stream, false);
+
+    // Tail flush: a final fragment below UP_GRANT_MIN would otherwise wait
+    // for more upload data that may never arrive, leaving Go's upload
+    // window permanently short by that amount for this stream.
+    if (stream.upOwed > 0 && !stream.upFlushTimer) {
+      stream.upFlushTimer = setTimeout(() => {
+        stream.upFlushTimer = null;
+
+        if (this.streams.get(id) === stream) this.grantUp(id, stream, true);
+      }, 25);
+    }
   }
 
   grantUp(id, stream, force) {
@@ -2092,6 +2556,11 @@ export class TunnelDO {
     const owed = stream.upOwed;
     stream.upOwed = 0;
     this.upDeferred.delete(id);
+
+    if (stream.upFlushTimer) {
+      clearTimeout(stream.upFlushTimer);
+      stream.upFlushTimer = null;
+    }
 
     const payload = new Uint8Array(4);
     new DataView(payload.buffer).setUint32(0, Math.min(owed, 0xffffffff));
@@ -2239,6 +2708,11 @@ export class TunnelDO {
     stream.outQueue = [];
     stream.outHead = 0;
     this.upDeferred.delete(id);
+
+    if (stream.upFlushTimer) {
+      clearTimeout(stream.upFlushTimer);
+      stream.upFlushTimer = null;
+    }
 
     if (stream.abortDial) stream.abortDial();
 
