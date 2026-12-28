@@ -10,7 +10,8 @@
 //    Xray layout (session/seq in the path, upload data in the POST body,
 //    Referer x_padding). Knobs: XHTTP_MAX_POST_BYTES (default 1000000, the
 //    Xray default the origin enforces), XHTTP_POST_CONCURRENCY (8),
-//    XHTTP_PADDING_MIN/MAX (100/1000 - mirror a custom origin range here).
+//    XHTTP_PADDING_MIN/MAX (100/1000 - mirror a custom origin range here),
+//    XHTTP_COALESCE_MS (3; brief POST coalescing window for bulk uploads).
 //    The Go relay terminates the same packet-up shape from the phone on its
 //    own PUBLIC_XHTTP_PATH, so WS and XHTTP client links coexist; move
 //    either path in either config independently.
@@ -119,7 +120,11 @@ const INITIAL_WINDOW = 512 * 1024;
 // Upload flow control (user -> origin). Credit goes back to Go in blocks of at
 // least UP_GRANT_MIN; while the origin socket holds more than UP_LOW_WATER
 // unsent bytes the credit is held back and re-checked every UP_POLL_MS.
-const UP_GRANT_MIN = 16 * 1024;
+// 0: grant upload credit on every ack. The previous 16 KB minimum (plus the
+// 25 ms tail timer) quantized credit returns and added up to ~25 ms of
+// jitter to upload-paced flows. WINDOW frames are small and cheap; Go
+// coalesces its wakeups. (The tail timer below is kept as a safety net.)
+const UP_GRANT_MIN = 0;
 const UP_LOW_WATER = 512 * 1024;
 const UP_POLL_MS = 25;
 const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
@@ -127,7 +132,7 @@ const MAX_TOTAL_BACKLOG = 40 * 1024 * 1024;
 
 // Outbound priority scheduler (Worker -> Go).
 const PACE_BYTES = 128 * 1024; // keep at most this much in the socket's own buffer
-const PACE_MS = 2; // how often to look again while the socket is full
+const PACE_MS = 1; // how often to look again while the socket is full
 const YOUNG_DOWN_BYTES = 512 * 1024; // the first bytes of a stream are high priority
 const SCHED_CAP = 24 * 1024 * 1024; // bulk frames held here at most; beyond it they go out at once
 
@@ -917,6 +922,7 @@ export class XhttpOrigin {
     postConcurrency,
     padMin,
     padMax,
+    coalesceMs,
   }) {
     this.kind = "xhttp";
     this.supportsBackpressure = true;
@@ -929,6 +935,8 @@ export class XhttpOrigin {
     this.postConcurrency = postConcurrency;
     this.padMin = padMin;
     this.padMax = padMax;
+    this.coalesceMs = coalesceMs || 0;
+    this.postTimer = null;
 
     this.reader = null;
     this.readyState = 1;
@@ -1029,7 +1037,30 @@ export class XhttpOrigin {
       this.queuedBytes += slice.byteLength;
     }
 
-    this.pumpPosts();
+    this.maybePumpPosts();
+  }
+
+  // Launch POSTs now, unless uploads just started arriving: wait a few ms
+  // to coalesce the burst into large POSTs instead of one fetch() per
+  // tunnel chunk. Queued bytes at/above the coalesce target (256 KB,
+  // capped by maxPostBytes) skip the wait, so bulk pipelines never stall
+  // on the timer; a lone small request waits only coalesceMs (default 3).
+  maybePumpPosts() {
+    if (this.closed || this.queue.length === 0) return;
+
+    const target = Math.min(this.maxPostBytes, 256 * 1024);
+
+    if (this.coalesceMs <= 0 || this.queuedBytes >= target) {
+      this.pumpPosts();
+      return;
+    }
+
+    if (this.postTimer) return;
+
+    this.postTimer = setTimeout(() => {
+      this.postTimer = null;
+      this.pumpPosts();
+    }, this.coalesceMs);
   }
 
   pumpPosts() {
@@ -1106,7 +1137,7 @@ export class XhttpOrigin {
     // The origin has accepted these bytes: hand the credit back to Go.
     if (this.onUploadAck) this.onUploadAck(total);
 
-    this.pumpPosts();
+    this.maybePumpPosts();
   }
 
   close() {
@@ -1141,6 +1172,11 @@ export class XhttpOrigin {
       const wake = this.resumeWaiter;
       this.resumeWaiter = null;
       wake();
+    }
+
+    if (this.postTimer) {
+      clearTimeout(this.postTimer);
+      this.postTimer = null;
     }
 
     if (fireCallback && this.onClose && !this.closeFired) {
@@ -1185,6 +1221,7 @@ export async function openXhttpOrigin(originURL, opts, signal) {
     postConcurrency: opts.postConcurrency,
     padMin: opts.padMin,
     padMax: opts.padMax,
+    coalesceMs: opts.coalesceMs,
   });
 
   try {
@@ -1365,8 +1402,8 @@ export class TunnelDO {
     const poolTtl = Number.parseInt(env.ORIGIN_POOL_TTL_MS, 10);
     const poolDemand = Number.parseInt(env.ORIGIN_POOL_DEMAND_MS, 10);
 
-    // On by default (2). ORIGIN_POOL=0 turns it off.
-    this.poolSize = Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 4 ? poolSize : 2;
+    // On by default (4). ORIGIN_POOL=0 turns it off.
+    this.poolSize = Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 4 ? poolSize : 4;
     this.poolDisabledUntil = 0; // the guard switches the pool off for a while
     this.poolOutcomes = []; // last 20 pooled hand-outs: 1 = failed right away, 0 = worked
     this.poolTtlMs = Number.isInteger(poolTtl) && poolTtl >= 200 ? poolTtl : 2500;
@@ -1383,6 +1420,9 @@ export class TunnelDO {
     this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 32, 8);
     this.xhttpPadMin = clampIntEnv(env.XHTTP_PADDING_MIN, 1, 8000, 100);
     this.xhttpPadMax = clampIntEnv(env.XHTTP_PADDING_MAX, this.xhttpPadMin, 8000, 1000);
+    // Brief coalescing window before launching an upload POST from idle, so
+    // a burst of small tunnel chunks becomes few large POSTs (0 = instant).
+    this.xhttpCoalesceMs = clampIntEnv(env.XHTTP_COALESCE_MS, 0, 50, 0);
 
     this.streams = new Map(); // id -> stream (each pinned to one slot)
     this.heartbeat = null;
@@ -2056,6 +2096,7 @@ export class TunnelDO {
           postConcurrency: this.xhttpPostConcurrency,
           padMin: this.xhttpPadMin,
           padMax: this.xhttpPadMax,
+          coalesceMs: this.xhttpCoalesceMs,
         },
         signal
       );
