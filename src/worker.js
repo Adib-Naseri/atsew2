@@ -1,4 +1,22 @@
-// Protocol v2 frames, tunnel handshake v6.  (Worker revision 9)
+// Protocol v2 frames, tunnel handshake v6.  (Worker revision 10)
+//
+// Revision 10 - throughput/interactivity repair (r9 regression fixes, from
+// live /health evidence: paceKB pinned at the 32 KB floor on every tunnel,
+// per-stream credit windows stuck at their 512 KB floor):
+//  - Tunnel pacing is BDP-based now: urgent hiQ frames (READY/WINDOW/PONG,
+//    young-stream data) bypass the socket-buffer limit entirely; only bulk
+//    loQ frames are paced, to clamp(rate x (1.5xRTT + 50ms), 512KB, 4MB)
+//    using heartbeat-measured RTT. (r9 paced everything at 20ms-of-rate
+//    with a 32KB floor measured while throttled - a self-locking ceiling
+//    that also froze interactive traffic behind bulk downloads.)
+//  - Per-stream credit window 512KB -> 2MB (matches Go initialWindow).
+//  - XHTTP POSTs capped at 64KB by default (was 1MB): upload credit cycles
+//    in milliseconds instead of waiting for a megabyte to crawl up a lossy
+//    uplink, and interactive packets stop queuing behind huge POSTs in the
+//    origin's seq reorder. UP_LOW_WATER raised 512KB -> 4MB so the
+//    upload-credit gate does not slam shut on legitimate in-flight bytes.
+//  - Scheduler soft cap no longer force-flushes the bulk queue into the
+//    socket; force-flush only at a 48MB hard cap.
 //
 // Revision 9 - adaptive/self-tuning layer (live signals, no fixed constants
 // where a measurement exists):
@@ -132,7 +150,7 @@ const RECONNECT_MAX_MS = 20000;
 // credit with WINDOW frames, so one big download cannot fill the shared tunnel
 // and delay small requests. Past the backlog caps below the data is sent on
 // anyway instead of closing the stream.
-const INITIAL_WINDOW = 512 * 1024;
+const INITIAL_WINDOW = 2 * 1024 * 1024;
 
 // Upload flow control (user -> origin). Credit goes back to Go in blocks of at
 // least UP_GRANT_MIN; while the origin socket holds more than UP_LOW_WATER
@@ -142,16 +160,17 @@ const INITIAL_WINDOW = 512 * 1024;
 // jitter to upload-paced flows. WINDOW frames are small and cheap; Go
 // coalesces its wakeups. (The tail timer below is kept as a safety net.)
 const UP_GRANT_MIN = 0;
-const UP_LOW_WATER = 512 * 1024;
+const UP_LOW_WATER = 4 * 1024 * 1024;
 const UP_POLL_MS = 25;
 const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
 const MAX_TOTAL_BACKLOG = 40 * 1024 * 1024;
 
 // Outbound priority scheduler (Worker -> Go).
-const PACE_BYTES = 128 * 1024; // keep at most this much in the socket's own buffer
+const PACE_BYTES = 512 * 1024; // initial socket-buffer target; drainSlot adapts it to the tunnel BDP (floor 512KB)
 const PACE_MS = 1; // how often to look again while the socket is full
 const YOUNG_DOWN_BYTES = 512 * 1024; // the first bytes of a stream are high priority
-const SCHED_CAP = 24 * 1024 * 1024; // bulk frames held here at most; beyond it they go out at once
+const SCHED_CAP = 24 * 1024 * 1024; // scheduler memory soft cap; beyond it drainSlot runs (hiQ unpached, bulk paced)
+const SCHED_HARD_CAP_BYTES = 48 * 1024 * 1024; // force-flush everything only beyond this
 
 // Tunnels. Override with the TUNNELS variable (1-6).
 const TUNNEL_VERSION = "6";
@@ -1421,6 +1440,8 @@ export class TunnelDO {
       paceBytes: PACE_BYTES, // adaptive shallow-buffer target (see drainSlot)
       paceAt: 0,
       paceSent: 0,
+      pingAt: 0, // heartbeat PING send time (RTT measurement)
+      rttMinMs: 0, // heartbeat-measured tunnel RTT (drives paceBytes)
     }));
     this.schedBytes = 0; // bytes waiting in the scheduler queues, all tunnels
 
@@ -1449,7 +1470,7 @@ export class TunnelDO {
     this.dialEmaMs = 700; // learned origin-dial latency (drives hedge timers)
 
     // Packet-up XHTTP origin client tunables (see XhttpOrigin).
-    this.xhttpMaxPostBytes = clampIntEnv(env.XHTTP_MAX_POST_BYTES, 4096, 4 * 1024 * 1024, 1000000);
+    this.xhttpMaxPostBytes = clampIntEnv(env.XHTTP_MAX_POST_BYTES, 4096, 4 * 1024 * 1024, 65536);
     this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 16, 8);
     this.xhttpPostWindow = this.xhttpPostConcurrency; // AIMD-adapted live
     this.xhttpPoolSize = clampIntEnv(env.XHTTP_POOL, 0, 4, 2); // pre-opened XHTTP GETs
@@ -1577,7 +1598,7 @@ export class TunnelDO {
 
       return prettyJson(
         {
-          version: "2r8",
+          version: "2r10",
           startedAt: new Date(this.started).toISOString(),
           originMode: this.originMode,
           socketDisabledForMs: Math.max(0, this.socketDisabledUntil - now),
@@ -1592,6 +1613,7 @@ export class TunnelDO {
             retryInMs: s.nextAttempt ? Math.max(0, s.nextAttempt - now) : 0,
             lastDrop: s.lastDrop,
             paceKB: Math.round((s.paceBytes || PACE_BYTES) / 1024),
+            rttMs: s.rttMinMs || 0,
           })),
           streams: this.streams.size,
           streamsByTransport: perTransport,
@@ -1869,6 +1891,7 @@ export class TunnelDO {
           continue;
         }
 
+        slot.pingAt = now;
         this.sendOn(slot, PING, 0);
       }
 
@@ -1936,9 +1959,14 @@ export class TunnelDO {
     } else {
       // Bounded memory: past the cap the whole bulk queue is sent at once
       // (order kept), which is how big downloads were always handled.
-      if (this.schedBytes + frame.byteLength > SCHED_CAP) {
+      if (this.schedBytes + frame.byteLength > SCHED_HARD_CAP_BYTES) {
         this.stats.schedCapFlushes++;
         this.drainSlot(slot, true);
+      } else if (this.schedBytes + frame.byteLength > SCHED_CAP) {
+        // Soft cap: drain urgent frames now, keep bulk paced. Force-flushing
+        // the whole bulk queue (24 MB) into the socket buffer is what froze
+        // interactive traffic during big downloads.
+        this.drainSlot(slot, false);
       }
 
       slot.loQ.push(frame);
@@ -1968,10 +1996,12 @@ export class TunnelDO {
       return;
     }
 
-    // Adapt this tunnel's shallow-buffer target from measured drain rate:
-    // keep about 20 ms of data in the socket buffer (clamped 32-512 KB).
-    // Fast tunnels get fewer pump stalls; slow/lossy ones keep priority
-    // frames close to the wire instead of buried behind a deep buffer.
+    // Adapt this tunnel's socket-buffer target to the bandwidth-delay
+    // product: keep roughly (1.5 x RTT + 50 ms) worth of measured rate in
+    // flight (clamped 512 KB - 4 MB). The r9 version targeted 20 ms of the
+    // measured rate with a 32 KB floor; measured while itself throttled,
+    // that locked every tunnel at 32 KB (paceKB=32 in live /health) - a
+    // hard per-tunnel ceiling on ~100 ms paths.
     {
       const now = Date.now();
 
@@ -1980,15 +2010,22 @@ export class TunnelDO {
         slot.paceSent = 0;
       } else if (now - slot.paceAt >= 200 && slot.paceSent > 0) {
         const rate = slot.paceSent / ((now - slot.paceAt) / 1000);
+        const rttSec = (slot.rttMinMs || 150) / 1000;
 
-        slot.paceBytes = Math.min(512 * 1024, Math.max(32 * 1024, Math.round(rate * 0.02)));
+        slot.paceBytes = Math.min(4 * 1024 * 1024, Math.max(512 * 1024, Math.round(rate * (rttSec * 1.5 + 0.05))));
         slot.paceAt = now;
         slot.paceSent = 0;
       }
     }
 
     while (slot.hiQ.length > 0 || slot.loQ.length > 0) {
-      if (!force) {
+      const fromHi = slot.hiQ.length > 0;
+
+      // Urgent frames (READY/WINDOW/PONG and young-stream data at the head
+      // of hiQ) always go out immediately; pacing applies only to bulk loQ
+      // frames. r9's pump blocked hiQ behind the same buffer limit, so one
+      // bulk download froze credit returns and interactive traffic.
+      if (!fromHi && !force) {
         const buffered = ws.bufferedAmount;
 
         if (typeof buffered === "number" && buffered >= slot.paceBytes) {
@@ -1998,7 +2035,7 @@ export class TunnelDO {
         }
       }
 
-      const frame = slot.hiQ.length > 0 ? slot.hiQ.shift() : slot.loQ.shift();
+      const frame = fromHi ? slot.hiQ.shift() : slot.loQ.shift();
 
       this.schedBytes -= frame.byteLength;
 
@@ -2106,6 +2143,18 @@ export class TunnelDO {
         break;
 
       case PONG:
+        if (slot.pingAt) {
+          const rtt = Date.now() - slot.pingAt;
+
+          slot.pingAt = 0;
+
+          if (!slot.rttMinMs || rtt < slot.rttMinMs) {
+            slot.rttMinMs = rtt;
+          } else {
+            slot.rttMinMs = Math.round(slot.rttMinMs + (rtt - slot.rttMinMs) * 0.02);
+          }
+        }
+
         break;
 
       default:
