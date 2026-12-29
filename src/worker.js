@@ -1,4 +1,21 @@
-// Protocol v2 frames, tunnel handshake v6.  (Worker revision 8)
+// Protocol v2 frames, tunnel handshake v6.  (Worker revision 9)
+//
+// Revision 9 - adaptive/self-tuning layer (live signals, no fixed constants
+// where a measurement exists):
+//  - Dial hedging learns from measured origin-dial latency (EMA): hedge
+//    timers = ~0.75x / ~1.65x EMA instead of fixed 700/1800 ms.
+//  - Tunnel scheduler pacing (PACE_BYTES) adapts per tunnel from measured
+//    drain rate (20 ms of throughput, clamped 32-512 KB).
+//  - XHTTP POST concurrency is AIMD-tuned per Durable Object (additive
+//    increase on POST success, halving on failure) - it learns how much
+//    POST parallelism the origin/CF path actually sustains.
+//  - Warm pool exists per transport now: WS sockets (ORIGIN_POOL, default 4)
+//    and pre-opened XHTTP download GETs (XHTTP_POOL, default 2), sharing the
+//    same self-protection guard. Pool TTL adapts: grows toward 6 s while
+//    pooled hand-outs keep succeeding, halves on failures.
+//  - 6 tunnels by default (path diversity on lossy links; TUNNELS=1..6).
+//  - All adaptive state is exposed in /health (dialEmaMs, hedgeNextMs,
+//    xhttpPostWindow, per-slot paceKB) so behavior is observable live.
 //
 // Revision 8 - XHTTP (packet-up) origin leg + speed fixes:
 //  - Streams now arrive with a transport kind in the OPEN frame (1 = WS,
@@ -138,7 +155,7 @@ const SCHED_CAP = 24 * 1024 * 1024; // bulk frames held here at most; beyond it 
 
 // Tunnels. Override with the TUNNELS variable (1-6).
 const TUNNEL_VERSION = "6";
-const DEFAULT_TUNNELS = 4;
+const DEFAULT_TUNNELS = 6;
 const MAX_TUNNELS = 6;
 
 // Reconnect (per tunnel)
@@ -148,8 +165,9 @@ const TUNNEL_DIAL_TIMEOUT_MS = 6000;
 
 // Origin dialing: one 10 s budget, extra parallel attempts at these times.
 const ORIGIN_DIAL_TIMEOUT_MS = 10000;
-const ORIGIN_HEDGE_AT_MS = [700, 1800];
-const ORIGIN_DIAL_ATTEMPTS = 1 + ORIGIN_HEDGE_AT_MS.length;
+// Hedge timers are adaptive (hedgeTimes() from dialEmaMs); these were the
+// fixed r7 values and remain the initial EMA's neighbourhood.
+const ORIGIN_DIAL_ATTEMPTS = 3;
 
 // Heartbeat (set HEARTBEAT_MS = 0 to disable)
 const HEARTBEAT_MS = 15000;
@@ -907,9 +925,10 @@ export async function openRawOrigin(connect, originURL, connectHost, signal) {
 //
 // pause()/resume() stop/start reading the download response, applying
 // HTTP/2 flow-control backpressure to the origin, so this transport claims
-// supportsBackpressure. It cannot use the warm origin pool: a pre-opened
-// download GET belongs to a session that would sit bound-but-idle at the
-// origin, and XHTTP dials are one GET plus the first POSTs anyway.
+// supportsBackpressure. Pre-opened download GETs can be pooled (see
+// TunnelDO warm pool): the GET binds the session at the origin and waits
+// for the first POSTs, exactly like a pooled WS socket waits for its first
+// frame - same TTL/guard discipline applies.
 
 export class XhttpOrigin {
   constructor({
@@ -1063,10 +1082,18 @@ export class XhttpOrigin {
     }, this.coalesceMs);
   }
 
+  // May be a number or a () => number supplied by TunnelDO (AIMD window).
+  postLimit() {
+    const v = this.postConcurrency;
+    const n = typeof v === "function" ? v() : v;
+
+    return Math.max(1, n || 1);
+  }
+
   pumpPosts() {
     if (this.closed) return;
 
-    while (this.inflightPosts < this.postConcurrency && this.queue.length > 0) {
+    while (this.inflightPosts < this.postLimit() && this.queue.length > 0) {
       // Coalesce whatever is already queued into one POST (no waiting for
       // more data, so small requests are never delayed by this).
       const parts = [];
@@ -1391,6 +1418,9 @@ export class TunnelDO {
       hiQ: new FrameQueue(), // frames waiting to be written: urgent ...
       loQ: new FrameQueue(), // ... and bulk
       pumpTimer: null,
+      paceBytes: PACE_BYTES, // adaptive shallow-buffer target (see drainSlot)
+      paceAt: 0,
+      paceSent: 0,
     }));
     this.schedBytes = 0; // bytes waiting in the scheduler queues, all tunnels
 
@@ -1408,16 +1438,21 @@ export class TunnelDO {
     this.poolOutcomes = []; // last 20 pooled hand-outs: 1 = failed right away, 0 = worked
     this.poolTtlMs = Number.isInteger(poolTtl) && poolTtl >= 200 ? poolTtl : 2500;
     this.poolDemandMs = Number.isInteger(poolDemand) && poolDemand >= 500 ? poolDemand : 15000;
-    this.pool = []; // { origin, born }, idle sockets waiting for a stream
-    this.poolWarming = 0;
+    this.pool = []; // { origin, born, transport }, idle sockets waiting for a stream
+    this.poolWarming = 0; // WS warm dials in flight
+    this.poolWarmingXhttp = 0; // XHTTP warm GETs in flight
+    this.poolGoodStreak = 0; // consecutive good pooled hand-outs (TTL learning)
     this.poolTimer = null;
     this.lastOpenAt = 0;
     this.socketDisabledUntil = 0; // auto mode: pause socket dials after repeated failures
     this.socketFailStreak = 0;
+    this.dialEmaMs = 700; // learned origin-dial latency (drives hedge timers)
 
     // Packet-up XHTTP origin client tunables (see XhttpOrigin).
     this.xhttpMaxPostBytes = clampIntEnv(env.XHTTP_MAX_POST_BYTES, 4096, 4 * 1024 * 1024, 1000000);
-    this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 32, 8);
+    this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 16, 8);
+    this.xhttpPostWindow = this.xhttpPostConcurrency; // AIMD-adapted live
+    this.xhttpPoolSize = clampIntEnv(env.XHTTP_POOL, 0, 4, 2); // pre-opened XHTTP GETs
     this.xhttpPadMin = clampIntEnv(env.XHTTP_PADDING_MIN, 1, 8000, 100);
     this.xhttpPadMax = clampIntEnv(env.XHTTP_PADDING_MAX, this.xhttpPadMin, 8000, 1000);
     // Brief coalescing window before launching an upload POST from idle, so
@@ -1556,6 +1591,7 @@ export class TunnelDO {
             streams: perSlot.get(s.index) || 0,
             retryInMs: s.nextAttempt ? Math.max(0, s.nextAttempt - now) : 0,
             lastDrop: s.lastDrop,
+            paceKB: Math.round((s.paceBytes || PACE_BYTES) / 1024),
           })),
           streams: this.streams.size,
           streamsByTransport: perTransport,
@@ -1565,6 +1601,10 @@ export class TunnelDO {
             xhttpMaxPostBytes: this.xhttpMaxPostBytes,
             xhttpPostConcurrency: this.xhttpPostConcurrency,
             xhttpPadding: `${this.xhttpPadMin}-${this.xhttpPadMax}`,
+            xhttpPoolSize: this.xhttpPoolSize,
+            xhttpPostWindow: Math.round(this.xhttpPostWindow * 10) / 10,
+            dialEmaMs: Math.round(this.dialEmaMs),
+            hedgeNextMs: this.hedgeTimes(),
             note: "xhttp streams need HTTP/2 (ALPN h2) to the origin; padding range must fit the origin's xPaddingBytes",
           },
           pending: [...this.streams.values()].filter((s) => !s.ws).length,
@@ -1928,11 +1968,30 @@ export class TunnelDO {
       return;
     }
 
+    // Adapt this tunnel's shallow-buffer target from measured drain rate:
+    // keep about 20 ms of data in the socket buffer (clamped 32-512 KB).
+    // Fast tunnels get fewer pump stalls; slow/lossy ones keep priority
+    // frames close to the wire instead of buried behind a deep buffer.
+    {
+      const now = Date.now();
+
+      if (!slot.paceAt) {
+        slot.paceAt = now;
+        slot.paceSent = 0;
+      } else if (now - slot.paceAt >= 200 && slot.paceSent > 0) {
+        const rate = slot.paceSent / ((now - slot.paceAt) / 1000);
+
+        slot.paceBytes = Math.min(512 * 1024, Math.max(32 * 1024, Math.round(rate * 0.02)));
+        slot.paceAt = now;
+        slot.paceSent = 0;
+      }
+    }
+
     while (slot.hiQ.length > 0 || slot.loQ.length > 0) {
       if (!force) {
         const buffered = ws.bufferedAmount;
 
-        if (typeof buffered === "number" && buffered >= PACE_BYTES) {
+        if (typeof buffered === "number" && buffered >= slot.paceBytes) {
           this.stats.schedPaced++;
           this.schedulePump(slot);
           return;
@@ -1945,6 +2004,7 @@ export class TunnelDO {
 
       try {
         ws.send(frame);
+        slot.paceSent += frame.byteLength;
         this.stats.tunnelMessagesOut++;
       } catch {
         this.dropSlot(slot, ws, "send failed");
@@ -2093,7 +2153,7 @@ export class TunnelDO {
         this.env.ORIGIN_XHTTP_URL,
         {
           maxPostBytes: this.xhttpMaxPostBytes,
-          postConcurrency: this.xhttpPostConcurrency,
+          postConcurrency: () => Math.max(1, Math.round(this.xhttpPostWindow)),
           padMin: this.xhttpPadMin,
           padMax: this.xhttpPadMax,
           coalesceMs: this.xhttpCoalesceMs,
@@ -2105,8 +2165,12 @@ export class TunnelDO {
         if (ok) {
           this.stats.xhttpPosts++;
           this.stats.xhttpPostBytes += bytes;
+          // AIMD increase: probe for more POST parallelism, gently.
+          this.xhttpPostWindow = Math.min(16, this.xhttpPostWindow + 1 / this.xhttpPostWindow);
         } else {
           this.stats.xhttpPostFailures++;
+          // AIMD decrease: the path/origin is struggling; back off fast.
+          this.xhttpPostWindow = Math.max(1, this.xhttpPostWindow * 0.5);
         }
       };
 
@@ -2144,8 +2208,16 @@ export class TunnelDO {
 
   // ---- warm pool (opt-in) ----
 
-  poolActive() {
-    return this.poolSize > 0 && Date.now() >= this.poolDisabledUntil;
+  poolSizeFor(transport) {
+    return transport === "xhttp" ? this.xhttpPoolSize : this.poolSize;
+  }
+
+  poolWarmingFor(transport) {
+    return transport === "xhttp" ? this.poolWarmingXhttp : this.poolWarming;
+  }
+
+  poolActive(transport = "ws") {
+    return this.poolSizeFor(transport) > 0 && Date.now() >= this.poolDisabledUntil;
   }
 
   // Self-protection: the pool must never make things worse. If the origin keeps
@@ -2158,13 +2230,23 @@ export class TunnelDO {
 
     if (bad) this.stats.poolBad = (this.stats.poolBad || 0) + 1;
 
+    // Adaptive TTL: pooled hand-outs that keep working earn a longer idle
+    // tolerance (up to 6 s, fewer re-dials); failures halve it toward 1 s.
+    if (bad) {
+      this.poolGoodStreak = 0;
+      this.poolTtlMs = Math.max(1000, Math.round(this.poolTtlMs * 0.5));
+    } else if (++this.poolGoodStreak >= 5) {
+      this.poolGoodStreak = 0;
+      this.poolTtlMs = Math.min(6000, Math.round(this.poolTtlMs * 1.5));
+    }
+
     const failures = this.poolOutcomes.reduce((a, b) => a + b, 0);
 
     if (failures >= 3) this.disablePool(`${failures} of the last ${this.poolOutcomes.length} pooled sockets failed right after use`);
   }
 
   disablePool(reason) {
-    if (!this.poolActive()) return;
+    if (Date.now() < this.poolDisabledUntil) return; // already off
 
     this.poolDisabledUntil = Date.now() + 10 * 60 * 1000;
     this.poolOutcomes = [];
@@ -2175,14 +2257,19 @@ export class TunnelDO {
     this.pool = [];
   }
 
-  // A fresh idle socket, or null. Newest first; dead or old ones are dropped.
-  takePooled() {
+  // A fresh idle socket of this transport, or null. Newest first; dead or
+  // old ones of that transport are dropped (the other transport's entries
+  // are left for the pool timer).
+  takePooled(transport = "ws") {
     const now = Date.now();
 
-    if (!this.poolActive()) return null;
+    if (!this.poolActive(transport)) return null;
 
-    while (this.pool.length) {
-      const entry = this.pool.pop();
+    for (let i = this.pool.length - 1; i >= 0; i--) {
+      if (this.pool[i].transport !== transport) continue;
+
+      const entry = this.pool[i];
+      this.pool.splice(i, 1);
 
       if (entry.origin.readyState === 1 && now - entry.born < this.poolTtlMs) {
         entry.origin.onMessage = null;
@@ -2204,36 +2291,43 @@ export class TunnelDO {
     if (at >= 0) this.pool.splice(at, 1);
   }
 
-  // Keeps poolSize idle sockets ready, but only while streams are being
-  // opened: an idle tunnel makes no extra connections.
-  refillPool() {
-    if (!this.poolActive() || this.connectedCount() === 0) return;
+  // Keeps idle sockets of one transport ready, but only while streams are
+  // being opened: an idle tunnel makes no extra connections.
+  refillPool(transport = "ws") {
+    if (!this.poolActive(transport) || this.connectedCount() === 0) return;
     if (Date.now() - this.lastOpenAt > this.poolDemandMs) return;
 
-    const want = this.poolSize - this.pool.length - this.poolWarming;
+    const idle = this.pool.filter((e) => e.transport === transport).length;
+    const want = this.poolSizeFor(transport) - idle - this.poolWarmingFor(transport);
 
     for (let i = 0; i < want; i++) {
-      this.poolWarming++;
-      this.state.waitUntil(this.warmOne());
+      if (transport === "xhttp") this.poolWarmingXhttp++;
+      else this.poolWarming++;
+
+      this.state.waitUntil(this.warmOne(transport));
     }
   }
 
-  async warmOne() {
+  async warmOne(transport = "ws") {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
 
     try {
       this.stats.poolDials++;
 
-      const origin = await this.dialOnce("fetch", controller.signal, null);
+      const origin = await this.dialOnce(
+        transport === "xhttp" ? "xhttp" : "fetch",
+        controller.signal,
+        null
+      );
 
       // The pool was switched off while this socket was being dialed.
-      if (!this.poolActive()) {
+      if (!this.poolActive(transport)) {
         origin.discard();
         return;
       }
 
-      const entry = { origin, born: Date.now() };
+      const entry = { origin, born: Date.now(), transport };
 
       // Idle sockets must not talk, and a close while idle takes them out.
       origin.onMessage = () => {
@@ -2258,12 +2352,14 @@ export class TunnelDO {
       this.stats.poolDialFailures++;
     } finally {
       clearTimeout(timer);
-      this.poolWarming--;
+
+      if (transport === "xhttp") this.poolWarmingXhttp--;
+      else this.poolWarming--;
     }
   }
 
   startPoolTimer() {
-    if (this.poolTimer !== null || this.poolSize === 0) return;
+    if (this.poolTimer !== null || (this.poolSize === 0 && this.xhttpPoolSize === 0)) return;
 
     this.poolTimer = setInterval(() => {
       const now = Date.now();
@@ -2278,7 +2374,7 @@ export class TunnelDO {
 
       if (now - this.lastOpenAt > this.poolDemandMs) {
         // No streams for a while: let the pool run dry and stop the timer.
-        if (this.pool.length === 0 && this.poolWarming === 0) {
+        if (this.pool.length === 0 && this.poolWarming === 0 && this.poolWarmingXhttp === 0) {
           clearInterval(this.poolTimer);
           this.poolTimer = null;
         }
@@ -2286,22 +2382,23 @@ export class TunnelDO {
         return;
       }
 
-      this.refillPool();
+      this.refillPool("ws");
+      this.refillPool("xhttp");
     }, 1000);
   }
 
   // Resolves with an origin connection (not started yet), or null.
-  // Attempts start at 0 ms and at ORIGIN_HEDGE_AT_MS (if nothing connected
+  // Attempts start at 0 ms and at the adaptive hedge times (if nothing connected
   // yet); a fast failure starts the next attempt immediately. The first
   // attempt to connect wins and the rest are cancelled or closed.
   dialOrigin(stream) {
-    // The pool holds pre-opened WS sockets; XHTTP sessions cannot be pooled.
-    if (stream.transport !== "xhttp" && this.poolActive()) {
-      const pooled = this.takePooled();
+    // Warm pool (per transport): pre-opened WS sockets / XHTTP GETs.
+    if (this.poolActive(stream.transport)) {
+      const pooled = this.takePooled(stream.transport);
 
       if (pooled) {
         this.stats.poolHits++;
-        this.refillPool();
+        this.refillPool(stream.transport);
         return Promise.resolve(pooled);
       }
 
@@ -2393,7 +2490,7 @@ export class TunnelDO {
 
       stream.abortDial = () => settle(null, 0, "fetch", false);
 
-      for (const ms of ORIGIN_HEDGE_AT_MS) {
+      for (const ms of this.hedgeTimes()) {
         timers.push(setTimeout(launch, ms));
       }
 
@@ -2403,7 +2500,18 @@ export class TunnelDO {
     });
   }
 
+  // Adaptive hedge timers from the learned dial latency: first hedge at
+  // ~0.75x EMA (clamped 200-700 ms), second ~0.9x EMA after that (400-1400).
+  hedgeTimes() {
+    const h1 = Math.min(700, Math.max(200, Math.round(this.dialEmaMs * 0.75)));
+    const h2 = h1 + Math.min(1400, Math.max(400, Math.round(this.dialEmaMs * 0.9)));
+
+    return [h1, h2];
+  }
+
   observeDial(ms) {
+    this.dialEmaMs = Math.round(this.dialEmaMs * 0.8 + ms * 0.2);
+
     let i = 0;
 
     while (i < HIST_BOUNDS.length && ms >= HIST_BOUNDS[i]) i++;
@@ -2444,7 +2552,7 @@ export class TunnelDO {
     this.stats.opens++;
     this.lastOpenAt = Date.now();
     this.startPoolTimer();
-    this.refillPool();
+    this.refillPool(transport);
 
     this.state.waitUntil(this.bindOrigin(id, stream));
   }
