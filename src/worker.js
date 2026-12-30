@@ -2,11 +2,14 @@
 //
 // Revision 11 - wire-speed repair. From live /health: 920-byte XHTTP upload
 // POSTs, origin pool switched off 23% of the time, dialWins [1142, 2, 0].
+//  - sendOn() defaults its payload: PING, PONG, READY and CLOSE carry none, and
+//    reading payload.byteLength without the default threw inside the message
+//    listener and killed every tunnel at 0 s.
 //  - Upload POSTs are coalesced: XHTTP_COALESCE_MS defaults to 4 and the pump
-//    waits for that window unless a full POST is already queued. At
-//    coalesceMs=0 every tunnel chunk became its own fetch(), i.e. ~1 KB of URL,
-//    padding, Referer and subrequest overhead to deliver 900 bytes.
-//    XHTTP_MAX_POST_BYTES defaults to 512 KB, concurrency 10.
+//    waits for that window unless a full POST is already queued. At 0 every
+//    tunnel chunk became its own fetch(), i.e. ~1 KB of URL, padding, Referer
+//    and subrequest overhead to deliver 900 bytes. XHTTP_MAX_POST_BYTES
+//    defaults to 512 KB, concurrency 10.
 //  - A dead pooled socket is retried instead of failing the user's stream
 //    (bindOrigin loop), and the pool guard needs 6 of 24 failures instead of
 //    3 of 20 before switching off, with a 60 s penalty that doubles instead of
@@ -24,10 +27,9 @@
 //  - Tunnels reconnect immediately when the object starts; the old 12 s dead
 //    gap after a DO restart was waiting for an alarm.
 //
-// Revision 10 - throughput/interactivity repair:
-//  - Tunnel pacing is BDP-based; urgent hiQ frames bypass the bulk limit.
-//  - Per-stream credit window 2 MB (matches Go initialWindow).
-//  - XHTTP POSTs capped (413 safety) and upload credit gated by UP_LOW_WATER.
+// Revision 10 - throughput/interactivity repair: BDP-based tunnel pacing with
+// urgent hiQ bypass, per-stream credit window 2 MB, POST ceiling for 413
+// safety, upload credit gated by UP_LOW_WATER.
 //
 // Revision 9 - adaptive layer: dial-hedge timers from measured dial EMA, AIMD
 // POST concurrency, warm pool per transport with adaptive TTL, 6 tunnels.
@@ -841,18 +843,15 @@ export async function openRawOrigin(connect, originURL, connectHost, signal) {
 //   download: GET  {base}/{sessionId}         long-lived streaming response
 //   upload:   POST {base}/{sessionId}/{seq}   one packet per POST, seq from 0
 //
-// {base} is the ORIGIN_XHTTP_URL path normalised to a trailing slash (exactly
-// Xray's GetNormalizedPath for path placement); the URL query of
-// ORIGIN_XHTTP_URL is kept on every request. Every request carries the
-// x_padding camouflage Xray clients send - as a Referer header (the normal
-// place) and, with the same value, as a fallback URL query parameter in case a
-// middlebox strips Referer (Xray's hub accepts either). Its length is random in
-// [padMin, padMax].
+// {base} is the ORIGIN_XHTTP_URL path normalised to a trailing slash; the URL
+// query of ORIGIN_XHTTP_URL is kept on every request. Every request carries the
+// x_padding camouflage Xray clients send - as a Referer header and, with the
+// same value, as a fallback URL query parameter in case a middlebox strips
+// Referer (Xray's hub accepts either).
 //
 // Uploads are queued and POSTed with limited concurrency. Packets get seq
 // numbers in launch order; POSTs may complete out of order and the origin
-// resequences them (its reorder buffer holds 30 packets by default, above
-// POST_CONCURRENCY). Consecutive queued packets are coalesced into one POST of
+// resequences them. Consecutive queued packets are coalesced into one POST of
 // up to maxPostBytes. From idle, the pump waits coalesceMs so a burst of small
 // tunnel chunks becomes one large POST instead of one fetch() each; a full POST
 // worth of data skips the wait, so nothing is delayed.
@@ -860,14 +859,11 @@ export async function openRawOrigin(connect, originURL, connectHost, signal) {
 // Upload credit back to Go is returned only when a POST completes with HTTP 200
 // - the moment the origin has accepted those bytes - via onUploadAck. That is
 // the backpressure signal: Go's upload window then bounds how much can pile up
-// here. buffered() likewise reports queued + in-flight POST bytes, which the
-// credit deferral logic polls.
+// here.
 //
 // pause()/resume() stop/start reading the download response, applying HTTP/2
 // flow-control backpressure to the origin, so this transport claims
-// supportsBackpressure. Pre-opened download GETs can be pooled (see TunnelDO
-// warm pool): the GET binds the session at the origin and waits for the first
-// POSTs, exactly like a pooled WS socket waits for its first frame.
+// supportsBackpressure.
 
 export class XhttpOrigin {
   constructor({
@@ -1891,7 +1887,9 @@ export class TunnelDO {
   // Queue one frame for Go. Urgent frames (control frames, the first bytes of a
   // stream) are written before bulk ones; see pump(). `stream` is only needed
   // for a CLOSE sent after the stream was removed from this.streams.
-  sendOn(slot, type, id, payload, stream) {
+  //
+  // payload defaults to empty: PING, PONG, READY and CLOSE all carry none.
+  sendOn(slot, type, id, payload = new Uint8Array(0), stream) {
     const ws = slot.ws;
 
     if (!ws || ws.readyState !== 1) return false;
@@ -2576,6 +2574,8 @@ export class TunnelDO {
       creditOnAck: false, // xhttp: credit arrives via onUploadAck (POST done)
       downSent: 0, // bytes of this stream handed to the scheduler so far
       lastDownHigh: true, // priority class of the stream's last DATA frame
+      pooledAt: 0,
+      gotDown: false,
     };
 
     this.streams.set(id, stream);
