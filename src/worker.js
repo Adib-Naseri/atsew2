@@ -1,126 +1,54 @@
-// Protocol v2 frames, tunnel handshake v6.  (Worker revision 10)
+// Protocol v2 frames, tunnel handshake v6.  (Worker revision 11)
 //
-// Revision 10 - throughput/interactivity repair (r9 regression fixes, from
-// live /health evidence: paceKB pinned at the 32 KB floor on every tunnel,
-// per-stream credit windows stuck at their 512 KB floor):
-//  - Tunnel pacing is BDP-based now: urgent hiQ frames (READY/WINDOW/PONG,
-//    young-stream data) bypass the socket-buffer limit entirely; only bulk
-//    loQ frames are paced, to clamp(rate x (1.5xRTT + 50ms), 512KB, 4MB)
-//    using heartbeat-measured RTT. (r9 paced everything at 20ms-of-rate
-//    with a 32KB floor measured while throttled - a self-locking ceiling
-//    that also froze interactive traffic behind bulk downloads.)
-//  - Per-stream credit window 512KB -> 2MB (matches Go initialWindow).
-//  - XHTTP POSTs capped at 64KB by default (was 1MB): upload credit cycles
-//    in milliseconds instead of waiting for a megabyte to crawl up a lossy
-//    uplink, and interactive packets stop queuing behind huge POSTs in the
-//    origin's seq reorder. UP_LOW_WATER raised 512KB -> 4MB so the
-//    upload-credit gate does not slam shut on legitimate in-flight bytes.
-//  - Scheduler soft cap no longer force-flushes the bulk queue into the
-//    socket; force-flush only at a 48MB hard cap.
+// Revision 11 - wire-speed repair. From live /health: 920-byte XHTTP upload
+// POSTs, origin pool switched off 23% of the time, dialWins [1142, 2, 0].
+//  - Upload POSTs are coalesced: XHTTP_COALESCE_MS defaults to 4 and the pump
+//    waits for that window unless a full POST is already queued. At
+//    coalesceMs=0 every tunnel chunk became its own fetch(), i.e. ~1 KB of URL,
+//    padding, Referer and subrequest overhead to deliver 900 bytes.
+//    XHTTP_MAX_POST_BYTES defaults to 512 KB, concurrency 10.
+//  - A dead pooled socket is retried instead of failing the user's stream
+//    (bindOrigin loop), and the pool guard needs 6 of 24 failures instead of
+//    3 of 20 before switching off, with a 60 s penalty that doubles instead of
+//    a flat 10 minutes. A false disable costs a cold TLS dial on every stream.
+//  - Idle sockets dying no longer disable the pool; they shorten the TTL.
+//  - Big DATA frames are sliced to 64 KB on the way out so a young stream's
+//    frame can be written between the slices. On a 10 Mbit/s uplink one
+//    512 KB frame blocked interactive traffic for ~400 ms.
+//  - hiQ is paced too (512 KB ceiling) instead of unbounded; bulk pace floor
+//    is 128 KB instead of 512 KB, well under a collapsed cwnd.
+//  - Upload credit is granted in >= 64 KB blocks again (tail flush 20 ms):
+//    at 0 every received DATA frame produced its own WINDOW frame.
+//  - MAX_PENDING_BYTES 1 MB (was 256 KB), which a phone outran during a cold
+//    dial. Hedge timers now fire past the measured dial time, not into it.
+//  - Tunnels reconnect immediately when the object starts; the old 12 s dead
+//    gap after a DO restart was waiting for an alarm.
 //
-// Revision 9 - adaptive/self-tuning layer (live signals, no fixed constants
-// where a measurement exists):
-//  - Dial hedging learns from measured origin-dial latency (EMA): hedge
-//    timers = ~0.75x / ~1.65x EMA instead of fixed 700/1800 ms.
-//  - Tunnel scheduler pacing (PACE_BYTES) adapts per tunnel from measured
-//    drain rate (20 ms of throughput, clamped 32-512 KB).
-//  - XHTTP POST concurrency is AIMD-tuned per Durable Object (additive
-//    increase on POST success, halving on failure) - it learns how much
-//    POST parallelism the origin/CF path actually sustains.
-//  - Warm pool exists per transport now: WS sockets (ORIGIN_POOL, default 4)
-//    and pre-opened XHTTP download GETs (XHTTP_POOL, default 2), sharing the
-//    same self-protection guard. Pool TTL adapts: grows toward 6 s while
-//    pooled hand-outs keep succeeding, halves on failures.
-//  - 6 tunnels by default (path diversity on lossy links; TUNNELS=1..6).
-//  - All adaptive state is exposed in /health (dialEmaMs, hedgeNextMs,
-//    xhttpPostWindow, per-slot paceKB) so behavior is observable live.
+// Revision 10 - throughput/interactivity repair:
+//  - Tunnel pacing is BDP-based; urgent hiQ frames bypass the bulk limit.
+//  - Per-stream credit window 2 MB (matches Go initialWindow).
+//  - XHTTP POSTs capped (413 safety) and upload credit gated by UP_LOW_WATER.
 //
-// Revision 8 - XHTTP (packet-up) origin leg + speed fixes:
-//  - Streams now arrive with a transport kind in the OPEN frame (1 = WS,
-//    2 = XHTTP). WS streams dial ORIGIN_URL exactly as before. XHTTP streams
-//    dial ORIGIN_XHTTP_URL (default: ORIGIN_URL) with a packet-up client
-//    (XhttpOrigin below): a long download GET {path}/{session} plus upload
-//    POSTs {path}/{session}/{seq}. That origin leg needs HTTP/2 (ALPN h2) -
-//    Workers fetch negotiates h2 to origins that offer it - and the default
-//    Xray layout (session/seq in the path, upload data in the POST body,
-//    Referer x_padding). Knobs: XHTTP_MAX_POST_BYTES (default 1000000, the
-//    Xray default the origin enforces), XHTTP_POST_CONCURRENCY (8),
-//    XHTTP_PADDING_MIN/MAX (100/1000 - mirror a custom origin range here),
-//    XHTTP_COALESCE_MS (3; brief POST coalescing window for bulk uploads).
-//    The Go relay terminates the same packet-up shape from the phone on its
-//    own PUBLIC_XHTTP_PATH, so WS and XHTTP client links coexist; move
-//    either path in either config independently.
-//  - Upload credit tail flush: bytes owed below UP_GRANT_MIN are now granted
-//    after a short timer instead of waiting for more upload data that may
-//    never come (a small last fragment could stall a big upload).
-//  - UP_GRANT_MIN 64 KB -> 16 KB; scheduler PACE_MS 4 -> 2.
+// Revision 9 - adaptive layer: dial-hedge timers from measured dial EMA, AIMD
+// POST concurrency, warm pool per transport with adaptive TTL, 6 tunnels.
 //
-// Revision 7 - your Instagram benchmark (comment GIFs / images):
-//  - DO_LOCATION_HINT / DO_NAME: choose where the Durable Object runs. Every
-//    round trip of every new connection crosses the Go <-> Worker link, so the
-//    distance of the object from your Go server multiplies everything. Set
-//    DO_LOCATION_HINT=me (or eeur, weur, ...) together with a NEW DO_NAME
-//    (e.g. main2): the hint only applies when an object is first created.
-//    /health shows where it actually runs (location.colo) and the Go relay's
-//    /health shows the round trip to it (rttMinMs).
-//  - The origin pool is ON by default (2 sockets, 2.5 s lifetime, only while
-//    connections are being opened) and switches itself off for 10 minutes if
-//    the origin keeps killing idle sockets or pooled sockets keep failing
-//    right after use. ORIGIN_POOL=0 turns it off.
-//  - 4 tunnels by default (more parallel paths across the border).
-//  - Priority scheduler for everything sent to Go. READY, PONG, credit frames
-//    and the first 512 KB of every stream (a new connection: handshake, a
-//    comment GIF) go before bulk data (a reel video), and the tunnel socket's
-//    own buffer is kept shallow (bufferedAmount) so those frames really are
-//    next on the wire. Before, one fast video could bury every new connection:
-//    measured ping round trips of 9-45 seconds under a saturating download.
+// Revision 8 - XHTTP (packet-up) origin leg (XhttpOrigin): a long download GET
+// plus sequenced upload POSTs, needs HTTP/2 (ALPN h2) to the origin.
 //
-// Revision 6 notes:
+// Revision 7 - DO_LOCATION_HINT / DO_NAME, origin pool, priority scheduler.
 //
-// Revision 6 - what the logs of revision 5 showed:
-//  - Upload flow control. The Worker now returns upload credit (WINDOW frames
-//    to Go) as it passes data on to the origin, and holds it back while the
-//    origin socket is congested (bufferedAmount is a real signal on Workers).
-//    A big upload can no longer flood the tunnel, delay every new connection
-//    behind it, or pile up in this Durable Object's memory.
-//  - Tunnels come back faster: 6 s connect timeout (was 10 s, and a connect
-//    that takes longer is dead anyway), reconnect backoff capped at 20 s (was
-//    60 s), tunnel heartbeat 15 s / dead after 45 s.
-//  - Optional warm pool (ORIGIN_POOL=1..4, default 0 = off). Every new
-//    connection normally pays the TLS + WebSocket handshake to the origin
-//    (250-500 ms on your path). With a pool, a few origin sockets are opened
-//    ahead of time, only while connections are being opened, and live for just
-//    ORIGIN_POOL_TTL_MS (default 2500 ms, below typical server handshake
-//    timeouts). Sockets that die while idle are noticed by their close event
-//    and never handed out. /health shows poolHits / poolMisses / poolDiedIdle.
-//  - /health keeps a history of tunnel connects, drops and their reasons
-//    (recentEvents), including the close code, so a problem that is over can
-//    still be diagnosed.
-//
-// Revision 5 notes:
-//
-// Revision 5 - large downloads ("unexpected end of stream"):
-//  - A stream is never closed just because its backlog got big. Past the
-//    backlog caps the data is simply sent on (like the original relay did),
-//    and the Go relay now buffers it on disk instead of killing the stream.
-//  - Origin mode "socket"/"auto" (opt-in, see ORIGIN_MODE): the Worker talks
-//    to the origin over a raw TCP/TLS socket and speaks the WebSocket protocol
-//    itself. Unlike a fetch() WebSocket, a socket can be *paused*, so the
-//    Worker stops reading from the origin when the user cannot keep up. That is
-//    real end-to-end backpressure: the origin slows down, nothing piles up.
-//    Workers' connect() cannot reach Cloudflare-proxied hosts; in "auto" mode
-//    it quietly falls back to fetch() when that (or anything else) fails.
-//  - The old "slow tunnel" checks that dropped the whole tunnel when
-//    bufferedAmount was large are gone (they could kill every stream during a
-//    big download); bufferedAmount is only recorded for /health.
+// Revision 6 - upload flow control, faster tunnel recovery, warm pool.
 //
 // Variables (all optional):
-//   TUNNELS              parallel tunnels, 1-6 (default 3)
+//   TUNNELS              parallel tunnels, 1-8 (default 8)
 //   ORIGIN_MODE          fetch (default) | auto | socket
-//   ORIGIN_CONNECT_HOST  TCP address to connect to in socket mode (default: the
-//                        host of ORIGIN_URL); TLS still uses ORIGIN_URL's host
-//
-// Needs the revision 5 Go relay (handshake v4).
+//   ORIGIN_CONNECT_HOST  TCP address to connect to in socket mode
+//   ORIGIN_POOL          warm WS sockets, 0-4 (default 4, 0 = off)
+//   XHTTP_POOL           pre-opened XHTTP GETs, 0-4 (default 3)
+//   XHTTP_MAX_POST_BYTES upload POST ceiling (default 524288)
+//   XHTTP_POST_CONCURRENCY  1-16 (default 10)
+//   XHTTP_COALESCE_MS    0-50 (default 4)
+//   DO_LOCATION_HINT / DO_NAME   where the object runs
 
 const DEFAULT_SECRET =
   "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49";
@@ -140,52 +68,46 @@ const READY = 7;
 
 // Limit protection
 const MAX_PAYLOAD = 2 * 1024 * 1024;
-const MAX_PENDING_BYTES = 256 * 1024;
-const MAX_STREAMS = 192; // across all tunnels (was 128; keep Go in sync)
+const MAX_PENDING_BYTES = 1024 * 1024;
+const MAX_STREAMS = 256; // across all tunnels (keep Go in sync)
 const RECONNECT_MAX_MS = 20000;
 
 // Per-stream flow control (download direction, origin -> user).
-// A stream may have INITIAL_WINDOW bytes (more once Go has granted extra) in
-// flight toward Go; the rest waits in the stream's own queue here. Go returns
-// credit with WINDOW frames, so one big download cannot fill the shared tunnel
-// and delay small requests. Past the backlog caps below the data is sent on
-// anyway instead of closing the stream.
-const INITIAL_WINDOW = 2 * 1024 * 1024;
+const INITIAL_WINDOW = 4 * 1024 * 1024;
 
 // Upload flow control (user -> origin). Credit goes back to Go in blocks of at
 // least UP_GRANT_MIN; while the origin socket holds more than UP_LOW_WATER
 // unsent bytes the credit is held back and re-checked every UP_POLL_MS.
-// 0: grant upload credit on every ack. The previous 16 KB minimum (plus the
-// 25 ms tail timer) quantized credit returns and added up to ~25 ms of
-// jitter to upload-paced flows. WINDOW frames are small and cheap; Go
-// coalesces its wakeups. (The tail timer below is kept as a safety net.)
-const UP_GRANT_MIN = 0;
+const UP_GRANT_MIN = 64 * 1024;
+const UP_TAIL_MS = 20; // tail flush for a fragment smaller than UP_GRANT_MIN
 const UP_LOW_WATER = 4 * 1024 * 1024;
-const UP_POLL_MS = 25;
+const UP_POLL_MS = 20;
 const MAX_STREAM_BACKLOG = 32 * 1024 * 1024;
 const MAX_TOTAL_BACKLOG = 40 * 1024 * 1024;
 
 // Outbound priority scheduler (Worker -> Go).
-const PACE_BYTES = 512 * 1024; // initial socket-buffer target; drainSlot adapts it to the tunnel BDP (floor 512KB)
-const PACE_MS = 1; // how often to look again while the socket is full
+const PACE_BYTES = 256 * 1024; // initial socket-buffer target; drainSlot adapts it to the tunnel BDP
+const PACE_FLOOR = 128 * 1024;
+const PACE_CEIL = 2 * 1024 * 1024;
+const HI_PACE_FLOOR = 512 * 1024; // urgent frames keep a much looser ceiling
+const PACE_MS = 1;
 const YOUNG_DOWN_BYTES = 512 * 1024; // the first bytes of a stream are high priority
-const SCHED_CAP = 24 * 1024 * 1024; // scheduler memory soft cap; beyond it drainSlot runs (hiQ unpached, bulk paced)
-const SCHED_HARD_CAP_BYTES = 48 * 1024 * 1024; // force-flush everything only beyond this
+const DATA_SLICE = 64 * 1024; // a big DATA frame is sliced this small for interleaving
+const SCHED_CAP = 24 * 1024 * 1024;
+const SCHED_HARD_CAP_BYTES = 48 * 1024 * 1024;
 
-// Tunnels. Override with the TUNNELS variable (1-6).
+// Tunnels. Override with the TUNNELS variable (1-8).
 const TUNNEL_VERSION = "6";
-const DEFAULT_TUNNELS = 6;
-const MAX_TUNNELS = 6;
+const DEFAULT_TUNNELS = 8;
+const MAX_TUNNELS = 8;
 
 // Reconnect (per tunnel)
 const RECONNECT_MIN_MS = 1000;
 const STABLE_MS = 30000; // backoff only resets after this much uptime
 const TUNNEL_DIAL_TIMEOUT_MS = 6000;
 
-// Origin dialing: one 10 s budget, extra parallel attempts at these times.
+// Origin dialing: one 10 s budget, extra parallel attempts at the hedge times.
 const ORIGIN_DIAL_TIMEOUT_MS = 10000;
-// Hedge timers are adaptive (hedgeTimes() from dialEmaMs); these were the
-// fixed r7 values and remain the initial EMA's neighbourhood.
 const ORIGIN_DIAL_ATTEMPTS = 3;
 
 // Heartbeat (set HEARTBEAT_MS = 0 to disable)
@@ -919,35 +841,33 @@ export async function openRawOrigin(connect, originURL, connectHost, signal) {
 //   download: GET  {base}/{sessionId}         long-lived streaming response
 //   upload:   POST {base}/{sessionId}/{seq}   one packet per POST, seq from 0
 //
-// {base} is the ORIGIN_XHTTP_URL path normalised to a trailing slash
-// (exactly Xray's GetNormalizedPath for path placement); the URL query of
+// {base} is the ORIGIN_XHTTP_URL path normalised to a trailing slash (exactly
+// Xray's GetNormalizedPath for path placement); the URL query of
 // ORIGIN_XHTTP_URL is kept on every request. Every request carries the
 // x_padding camouflage Xray clients send - as a Referer header (the normal
-// place) and, with the same value, as a fallback URL query parameter in
-// case a middlebox strips Referer (Xray's hub accepts either). Its length
-// is random in [padMin, padMax] (default 100-1000, the Xray default range
-// the origin validates against; mirror a custom origin range with
-// XHTTP_PADDING_MIN/MAX).
+// place) and, with the same value, as a fallback URL query parameter in case a
+// middlebox strips Referer (Xray's hub accepts either). Its length is random in
+// [padMin, padMax].
 //
 // Uploads are queued and POSTed with limited concurrency. Packets get seq
 // numbers in launch order; POSTs may complete out of order and the origin
-// resequences them (its reorder buffer holds 30 packets by default, well
-// above POST_CONCURRENCY). Consecutive queued packets are coalesced into
-// one POST of up to maxPostBytes (default 1,000,000 = Xray's default
-// scMaxEachPostBytes; the origin rejects larger packets with HTTP 413).
+// resequences them (its reorder buffer holds 30 packets by default, above
+// POST_CONCURRENCY). Consecutive queued packets are coalesced into one POST of
+// up to maxPostBytes. From idle, the pump waits coalesceMs so a burst of small
+// tunnel chunks becomes one large POST instead of one fetch() each; a full POST
+// worth of data skips the wait, so nothing is delayed.
 //
-// Upload credit back to Go is returned only when a POST completes with
-// HTTP 200 - the moment the origin has accepted those bytes - via
-// onUploadAck. That is the backpressure signal: Go's upload window then
-// bounds how much can pile up here. buffered() likewise reports queued +
-// in-flight POST bytes, which the credit deferral logic polls.
+// Upload credit back to Go is returned only when a POST completes with HTTP 200
+// - the moment the origin has accepted those bytes - via onUploadAck. That is
+// the backpressure signal: Go's upload window then bounds how much can pile up
+// here. buffered() likewise reports queued + in-flight POST bytes, which the
+// credit deferral logic polls.
 //
-// pause()/resume() stop/start reading the download response, applying
-// HTTP/2 flow-control backpressure to the origin, so this transport claims
-// supportsBackpressure. Pre-opened download GETs can be pooled (see
-// TunnelDO warm pool): the GET binds the session at the origin and waits
-// for the first POSTs, exactly like a pooled WS socket waits for its first
-// frame - same TTL/guard discipline applies.
+// pause()/resume() stop/start reading the download response, applying HTTP/2
+// flow-control backpressure to the origin, so this transport claims
+// supportsBackpressure. Pre-opened download GETs can be pooled (see TunnelDO
+// warm pool): the GET binds the session at the origin and waits for the first
+// POSTs, exactly like a pooled WS socket waits for its first frame.
 
 export class XhttpOrigin {
   constructor({
@@ -1078,17 +998,23 @@ export class XhttpOrigin {
     this.maybePumpPosts();
   }
 
-  // Launch POSTs now, unless uploads just started arriving: wait a few ms
-  // to coalesce the burst into large POSTs instead of one fetch() per
-  // tunnel chunk. Queued bytes at/above the coalesce target (256 KB,
-  // capped by maxPostBytes) skip the wait, so bulk pipelines never stall
-  // on the timer; a lone small request waits only coalesceMs (default 3).
+  // Launch POSTs now, unless uploads just started arriving: wait a few ms to
+  // coalesce the burst into large POSTs instead of one fetch() per tunnel
+  // chunk. Queued bytes at/above the coalesce target skip the wait, so bulk
+  // pipelines never stall on the timer; a lone small request waits only
+  // coalesceMs.
   maybePumpPosts() {
     if (this.closed || this.queue.length === 0) return;
 
     const target = Math.min(this.maxPostBytes, 256 * 1024);
 
-    if (this.coalesceMs <= 0 || this.queuedBytes >= target) {
+    // Enough queued to fill a POST: go now, never wait on the timer.
+    if (this.queuedBytes >= target) {
+      this.pumpPosts();
+      return;
+    }
+
+    if (this.coalesceMs <= 0) {
       this.pumpPosts();
       return;
     }
@@ -1125,6 +1051,8 @@ export class XhttpOrigin {
 
         parts.push(item);
         total += item.byteLength;
+
+        if (parts.length >= 512) break;
       }
 
       for (let i = 0; i < parts.length; i++) this.queue.shift();
@@ -1141,8 +1069,9 @@ export class XhttpOrigin {
     }
   }
 
-  async launchPost(body, total, seq) {
+  async launchPost(body, total, seq, attempt = 0) {
     let failed = null;
+    let networkError = false;
 
     try {
       const { url, referer } = this.requestTarget(`/${seq}`);
@@ -1162,6 +1091,7 @@ export class XhttpOrigin {
       if (status !== 200) throw new Error(`Origin XHTTP upload returned HTTP ${status}`);
     } catch (error) {
       failed = error;
+      networkError = true;
     }
 
     this.inflightPosts--;
@@ -1171,6 +1101,19 @@ export class XhttpOrigin {
 
     if (failed) {
       this.lastError = String(failed?.message || failed);
+
+      // A thrown fetch never got a response: the origin may or may not have
+      // the bytes, and a duplicate seq is dropped by its reorder buffer, so
+      // one retry is safe and saves the whole stream.
+      if (networkError && attempt < 1 && !this.closed) {
+        setTimeout(() => {
+          if (this.closed) return;
+          this.inflightPosts++;
+          this.inflightBytes += total;
+          this.launchPost(body, total, seq, attempt + 1);
+        }, 25);
+        return;
+      }
 
       if (this.onPostResult) this.onPostResult(false, total);
 
@@ -1232,10 +1175,10 @@ export class XhttpOrigin {
   }
 }
 
-// Opens the download side of a packet-up session and resolves once the
-// origin has answered HTTP 200 (the XHTTP equivalent of a WS 101). The
-// returned origin is not started yet; start() begins delivering download
-// chunks, and send() may be called from then on.
+// Opens the download side of a packet-up session and resolves once the origin
+// has answered HTTP 200 (the XHTTP equivalent of a WS 101). The returned origin
+// is not started yet; start() begins delivering download chunks, and send() may
+// be called from then on.
 export async function openXhttpOrigin(originURL, opts, signal) {
   const url = new URL(originURL);
 
@@ -1456,8 +1399,9 @@ export class TunnelDO {
     // On by default (4). ORIGIN_POOL=0 turns it off.
     this.poolSize = Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 4 ? poolSize : 4;
     this.poolDisabledUntil = 0; // the guard switches the pool off for a while
-    this.poolOutcomes = []; // last 20 pooled hand-outs: 1 = failed right away, 0 = worked
-    this.poolTtlMs = Number.isInteger(poolTtl) && poolTtl >= 200 ? poolTtl : 2500;
+    this.poolOutcomes = []; // last 24 pooled hand-outs: 1 = failed right away, 0 = worked
+    this.poolTtlMs = Number.isInteger(poolTtl) && poolTtl >= 200 ? poolTtl : 4000;
+    this.poolBackoffMs = 60 * 1000; // grows on repeated disables, capped at 10 min
     this.poolDemandMs = Number.isInteger(poolDemand) && poolDemand >= 500 ? poolDemand : 15000;
     this.pool = []; // { origin, born, transport }, idle sockets waiting for a stream
     this.poolWarming = 0; // WS warm dials in flight
@@ -1465,20 +1409,21 @@ export class TunnelDO {
     this.poolGoodStreak = 0; // consecutive good pooled hand-outs (TTL learning)
     this.poolTimer = null;
     this.lastOpenAt = 0;
+    this.lastRefillAt = 0;
     this.socketDisabledUntil = 0; // auto mode: pause socket dials after repeated failures
     this.socketFailStreak = 0;
     this.dialEmaMs = 700; // learned origin-dial latency (drives hedge timers)
 
     // Packet-up XHTTP origin client tunables (see XhttpOrigin).
-    this.xhttpMaxPostBytes = clampIntEnv(env.XHTTP_MAX_POST_BYTES, 4096, 4 * 1024 * 1024, 65536);
-    this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 16, 8);
-    this.xhttpPostWindow = this.xhttpPostConcurrency; // AIMD-adapted live
-    this.xhttpPoolSize = clampIntEnv(env.XHTTP_POOL, 0, 4, 2); // pre-opened XHTTP GETs
+    this.xhttpMaxPostBytes = clampIntEnv(env.XHTTP_MAX_POST_BYTES, 16384, 1000000, 524288);
+    this.xhttpPostConcurrency = clampIntEnv(env.XHTTP_POST_CONCURRENCY, 1, 16, 10);
+    this.xhttpPostWindow = Math.min(this.xhttpPostConcurrency, 6); // AIMD-adapted live
+    this.xhttpPoolSize = clampIntEnv(env.XHTTP_POOL, 0, 4, 3); // pre-opened XHTTP GETs
     this.xhttpPadMin = clampIntEnv(env.XHTTP_PADDING_MIN, 1, 8000, 100);
     this.xhttpPadMax = clampIntEnv(env.XHTTP_PADDING_MAX, this.xhttpPadMin, 8000, 1000);
-    // Brief coalescing window before launching an upload POST from idle, so
-    // a burst of small tunnel chunks becomes few large POSTs (0 = instant).
-    this.xhttpCoalesceMs = clampIntEnv(env.XHTTP_COALESCE_MS, 0, 50, 0);
+    // Coalescing window before launching an upload POST from idle, so a burst
+    // of small tunnel chunks becomes few large POSTs (0 = instant).
+    this.xhttpCoalesceMs = clampIntEnv(env.XHTTP_COALESCE_MS, 0, 50, 4);
 
     this.streams = new Map(); // id -> stream (each pinned to one slot)
     this.heartbeat = null;
@@ -1492,12 +1437,16 @@ export class TunnelDO {
     this.started = Date.now();
     this.event("Durable Object started");
 
-
     this.colo = "";
     this.coloCountry = "";
     this.coloProbeMs = 0;
 
     if (env.DETECT_COLO !== "0") this.state.waitUntil(this.detectColo());
+
+    // Connect immediately. Without this a restart waited for the alarm or the
+    // 1-minute cron: a 12 s dead window on every object restart, and every
+    // stream on it died.
+    this.state.waitUntil(this.ensureAll().catch(() => {}));
 
     this.stats = {
       tunnelMessagesIn: 0,
@@ -1539,6 +1488,7 @@ export class TunnelDO {
       poolUnsolicited: 0,
       poolBad: 0,
       poolDisabled: 0,
+      poolRetries: 0,
       upWindowFramesOut: 0,
       upDeferrals: 0,
       upBufferedPeak: 0,
@@ -1546,6 +1496,7 @@ export class TunnelDO {
       schedPaced: 0, // times the socket was full and frames had to wait
       schedCapFlushes: 0, // times the bulk queue hit its cap and was sent at once
       schedPeakBytes: 0,
+      dataSlices: 0,
     };
   }
 
@@ -1598,7 +1549,7 @@ export class TunnelDO {
 
       return prettyJson(
         {
-          version: "2r10",
+          version: "2r11",
           startedAt: new Date(this.started).toISOString(),
           originMode: this.originMode,
           socketDisabledForMs: Math.max(0, this.socketDisabledUntil - now),
@@ -1625,6 +1576,9 @@ export class TunnelDO {
             xhttpPadding: `${this.xhttpPadMin}-${this.xhttpPadMax}`,
             xhttpPoolSize: this.xhttpPoolSize,
             xhttpPostWindow: Math.round(this.xhttpPostWindow * 10) / 10,
+            xhttpPostBytesPerPost: this.stats.xhttpPosts
+              ? Math.round(this.stats.xhttpPostBytes / this.stats.xhttpPosts)
+              : 0,
             dialEmaMs: Math.round(this.dialEmaMs),
             hedgeNextMs: this.hedgeTimes(),
             note: "xhttp streams need HTTP/2 (ALPN h2) to the origin; padding range must fit the origin's xPaddingBytes",
@@ -1638,6 +1592,7 @@ export class TunnelDO {
             bulkFrames: this.slots.reduce((a, sl) => a + sl.loQ.length, 0),
             capKB: SCHED_CAP / 1024,
             paceKB: PACE_BYTES / 1024,
+            sliceKB: DATA_SLICE / 1024,
           },
           location: {
             colo: this.colo,
@@ -1652,6 +1607,7 @@ export class TunnelDO {
             idleNow: this.pool.length,
             ttlMs: this.poolTtlMs,
             disabledForMs: Math.max(0, this.poolDisabledUntil - now),
+            backoffMs: this.poolBackoffMs,
           },
           backlogBytes: this.backlogBytes,
           dialTime: Object.fromEntries(
@@ -1940,39 +1896,56 @@ export class TunnelDO {
 
     if (!ws || ws.readyState !== 1) return false;
 
-    const frame = encodeFrame(type, id, payload);
     const info = stream || (id ? this.streams.get(id) : null);
 
     let high = true;
 
     if (type === DATA && info) {
+      high = info.downSent + payload.byteLength <= YOUNG_DOWN_BYTES;
       info.downSent += payload.byteLength;
-      high = info.downSent <= YOUNG_DOWN_BYTES;
       info.lastDownHigh = high;
     } else if (type === CLOSE && info) {
       // A CLOSE must not overtake the stream's own bulk data.
       high = info.lastDownHigh !== false;
     }
 
-    if (high) {
-      slot.hiQ.push(frame);
-    } else {
+    const total = 9 + payload.byteLength;
+
+    if (!high) {
       // Bounded memory: past the cap the whole bulk queue is sent at once
       // (order kept), which is how big downloads were always handled.
-      if (this.schedBytes + frame.byteLength > SCHED_HARD_CAP_BYTES) {
+      if (this.schedBytes + total > SCHED_HARD_CAP_BYTES) {
         this.stats.schedCapFlushes++;
         this.drainSlot(slot, true);
-      } else if (this.schedBytes + frame.byteLength > SCHED_CAP) {
+      } else if (this.schedBytes + total > SCHED_CAP) {
         // Soft cap: drain urgent frames now, keep bulk paced. Force-flushing
         // the whole bulk queue (24 MB) into the socket buffer is what froze
         // interactive traffic during big downloads.
         this.drainSlot(slot, false);
       }
-
-      slot.loQ.push(frame);
     }
 
-    this.schedBytes += frame.byteLength;
+    const queue = high ? slot.hiQ : slot.loQ;
+
+    // A big DATA frame is sliced so a young stream's frame can be written
+    // between the slices instead of waiting for the whole frame on a slow
+    // uplink (512 KB on 10 Mbit/s is ~400 ms of blocked interactive traffic).
+    // Every slice of one payload goes to the same queue, or they reorder.
+    if (type === DATA && payload.byteLength > DATA_SLICE) {
+      for (let off = 0; off < payload.byteLength; off += DATA_SLICE) {
+        const part = payload.subarray(off, Math.min(off + DATA_SLICE, payload.byteLength));
+        const frame = encodeFrame(DATA, id, part);
+
+        queue.push(frame);
+        this.schedBytes += frame.byteLength;
+        this.stats.dataSlices++;
+      }
+    } else {
+      const frame = encodeFrame(type, id, payload);
+
+      queue.push(frame);
+      this.schedBytes += frame.byteLength;
+    }
 
     if (this.schedBytes > this.stats.schedPeakBytes) {
       this.stats.schedPeakBytes = this.schedBytes;
@@ -1996,12 +1969,11 @@ export class TunnelDO {
       return;
     }
 
-    // Adapt this tunnel's socket-buffer target to the bandwidth-delay
-    // product: keep roughly (1.5 x RTT + 50 ms) worth of measured rate in
-    // flight (clamped 512 KB - 4 MB). The r9 version targeted 20 ms of the
-    // measured rate with a 32 KB floor; measured while itself throttled,
-    // that locked every tunnel at 32 KB (paceKB=32 in live /health) - a
-    // hard per-tunnel ceiling on ~100 ms paths.
+    // Adapt this tunnel's socket-buffer target to the bandwidth-delay product:
+    // keep roughly (1.2 x RTT + 30 ms) worth of measured rate in flight,
+    // clamped 128 KB - 2 MB. The floor stays well under a collapsed cwnd so
+    // bulk cannot bury interactive frames; the ceiling stops a fast path from
+    // queueing a megabyte of latency.
     {
       const now = Date.now();
 
@@ -2012,7 +1984,10 @@ export class TunnelDO {
         const rate = slot.paceSent / ((now - slot.paceAt) / 1000);
         const rttSec = (slot.rttMinMs || 150) / 1000;
 
-        slot.paceBytes = Math.min(4 * 1024 * 1024, Math.max(512 * 1024, Math.round(rate * (rttSec * 1.5 + 0.05))));
+        slot.paceBytes = Math.min(
+          PACE_CEIL,
+          Math.max(PACE_FLOOR, Math.round(rate * (rttSec * 1.2 + 0.03)))
+        );
         slot.paceAt = now;
         slot.paceSent = 0;
       }
@@ -2021,18 +1996,17 @@ export class TunnelDO {
     while (slot.hiQ.length > 0 || slot.loQ.length > 0) {
       const fromHi = slot.hiQ.length > 0;
 
-      // Urgent frames (READY/WINDOW/PONG and young-stream data at the head
-      // of hiQ) always go out immediately; pacing applies only to bulk loQ
-      // frames. r9's pump blocked hiQ behind the same buffer limit, so one
-      // bulk download froze credit returns and interactive traffic.
-      if (!fromHi && !force) {
-        const buffered = ws.bufferedAmount;
+      const buffered = ws.bufferedAmount;
 
-        if (typeof buffered === "number" && buffered >= slot.paceBytes) {
-          this.stats.schedPaced++;
-          this.schedulePump(slot);
-          return;
-        }
+      // hiQ keeps a much higher ceiling but is no longer unbounded: twenty
+      // young streams each pushing 512 KB would otherwise bury everything in
+      // a socket whose cwnd is a few KB.
+      const limit = fromHi ? Math.max(slot.paceBytes, HI_PACE_FLOOR) : slot.paceBytes;
+
+      if (!force && typeof buffered === "number" && buffered >= limit) {
+        this.stats.schedPaced++;
+        this.schedulePump(slot);
+        return;
       }
 
       const frame = fromHi ? slot.hiQ.shift() : slot.loQ.shift();
@@ -2215,7 +2189,7 @@ export class TunnelDO {
           this.stats.xhttpPosts++;
           this.stats.xhttpPostBytes += bytes;
           // AIMD increase: probe for more POST parallelism, gently.
-          this.xhttpPostWindow = Math.min(16, this.xhttpPostWindow + 1 / this.xhttpPostWindow);
+          this.xhttpPostWindow = Math.min(12, this.xhttpPostWindow + 1 / this.xhttpPostWindow);
         } else {
           this.stats.xhttpPostFailures++;
           // AIMD decrease: the path/origin is struggling; back off fast.
@@ -2255,7 +2229,7 @@ export class TunnelDO {
     return new FetchOrigin(response.webSocket);
   }
 
-  // ---- warm pool (opt-in) ----
+  // ---- warm pool ----
 
   poolSizeFor(transport) {
     return transport === "xhttp" ? this.xhttpPoolSize : this.poolSize;
@@ -2269,38 +2243,42 @@ export class TunnelDO {
     return this.poolSizeFor(transport) > 0 && Date.now() >= this.poolDisabledUntil;
   }
 
-  // Self-protection: the pool must never make things worse. If the origin keeps
-  // closing idle sockets, or pooled sockets keep failing right after they were
-  // handed out, switch it off for 10 minutes (and say so in /health).
+  // Self-protection: the pool must never make things worse. If pooled sockets
+  // keep failing right after they were handed out, switch it off for a while -
+  // but only on real evidence, because a false disable costs a cold TLS dial on
+  // every stream until it expires.
   poolOutcome(bad) {
     this.poolOutcomes.push(bad ? 1 : 0);
 
-    if (this.poolOutcomes.length > 20) this.poolOutcomes.shift();
+    if (this.poolOutcomes.length > 24) this.poolOutcomes.shift();
 
-    if (bad) this.stats.poolBad = (this.stats.poolBad || 0) + 1;
-
-    // Adaptive TTL: pooled hand-outs that keep working earn a longer idle
-    // tolerance (up to 6 s, fewer re-dials); failures halve it toward 1 s.
     if (bad) {
+      this.stats.poolBad = (this.stats.poolBad || 0) + 1;
       this.poolGoodStreak = 0;
-      this.poolTtlMs = Math.max(1000, Math.round(this.poolTtlMs * 0.5));
+      this.poolTtlMs = Math.max(1500, Math.round(this.poolTtlMs * 0.6));
     } else if (++this.poolGoodStreak >= 5) {
       this.poolGoodStreak = 0;
-      this.poolTtlMs = Math.min(6000, Math.round(this.poolTtlMs * 1.5));
+      this.poolTtlMs = Math.min(6000, Math.round(this.poolTtlMs * 1.3));
     }
 
     const failures = this.poolOutcomes.reduce((a, b) => a + b, 0);
 
-    if (failures >= 3) this.disablePool(`${failures} of the last ${this.poolOutcomes.length} pooled sockets failed right after use`);
+    // 3 of 20 (15%) is ordinary noise; 6 of 24 (25%) is a real problem.
+    if (failures >= 6) {
+      this.disablePool(`${failures} of the last ${this.poolOutcomes.length} pooled sockets failed right after use`);
+    }
   }
 
   disablePool(reason) {
     if (Date.now() < this.poolDisabledUntil) return; // already off
 
-    this.poolDisabledUntil = Date.now() + 10 * 60 * 1000;
+    const forMs = this.poolBackoffMs;
+
+    this.poolDisabledUntil = Date.now() + forMs;
+    this.poolBackoffMs = Math.min(10 * 60 * 1000, Math.round(this.poolBackoffMs * 2));
     this.poolOutcomes = [];
     this.stats.poolDisabled = (this.stats.poolDisabled || 0) + 1;
-    this.event(`origin pool switched off for 10 minutes: ${reason}`);
+    this.event(`origin pool switched off for ${Math.round(forMs / 1000)} s: ${reason}`);
 
     for (const entry of [...this.pool]) entry.origin.close();
     this.pool = [];
@@ -2389,9 +2367,10 @@ export class TunnelDO {
         this.stats.poolDiedIdle++;
         this.poolRemove(entry);
 
-        // Most idle sockets dying before use: this origin does not tolerate them.
+        // Idle sockets dying early means the origin does not tolerate them:
+        // shrink the TTL instead of switching the pool off entirely.
         if (this.stats.poolDials >= 10 && this.stats.poolDiedIdle / this.stats.poolDials > 0.4) {
-          this.disablePool(`${this.stats.poolDiedIdle} of ${this.stats.poolDials} idle sockets were closed by the origin`);
+          this.poolTtlMs = Math.max(1200, Math.round(this.poolTtlMs * 0.7));
         }
       };
 
@@ -2549,11 +2528,13 @@ export class TunnelDO {
     });
   }
 
-  // Adaptive hedge timers from the learned dial latency: first hedge at
-  // ~0.75x EMA (clamped 200-700 ms), second ~0.9x EMA after that (400-1400).
+  // Adaptive hedge timers from the learned dial latency. The EMA tracks a
+  // *successful* dial, which for a cold origin includes the TLS handshake
+  // (~3 RTT). Hedging at 0.75x of it fired before the first attempt could
+  // realistically finish: dialWins was [1142, 2, 0].
   hedgeTimes() {
-    const h1 = Math.min(700, Math.max(200, Math.round(this.dialEmaMs * 0.75)));
-    const h2 = h1 + Math.min(1400, Math.max(400, Math.round(this.dialEmaMs * 0.9)));
+    const h1 = Math.min(1200, Math.max(400, Math.round(this.dialEmaMs * 1.6)));
+    const h2 = h1 + Math.min(2400, Math.max(800, Math.round(this.dialEmaMs * 2.4)));
 
     return [h1, h2];
   }
@@ -2601,114 +2582,143 @@ export class TunnelDO {
     this.stats.opens++;
     this.lastOpenAt = Date.now();
     this.startPoolTimer();
-    this.refillPool(transport);
+
+    // Throttled: refilling on every single open made the pool churn origin
+    // sessions that were never used.
+    if (Date.now() - this.lastRefillAt > 200) {
+      this.lastRefillAt = Date.now();
+      this.refillPool(transport);
+    }
 
     this.state.waitUntil(this.bindOrigin(id, stream));
   }
 
   async bindOrigin(id, stream) {
-    const { slot, tunnel } = stream;
-    const origin = await this.dialOrigin(stream);
+    for (let attempt = 0; ; attempt++) {
+      const { slot, tunnel } = stream;
 
-    stream.abortDial = null;
+      stream.ws = null;
+      const origin = await this.dialOrigin(stream);
 
-    // Stream cancelled (or its tunnel replaced) while we were dialing.
-    if (this.streams.get(id) !== stream || slot.ws !== tunnel) {
-      if (origin) origin.discard();
+      stream.abortDial = null;
 
-      if (this.streams.get(id) === stream) {
-        this.closeStream(id, true);
+      // Stream cancelled (or its tunnel replaced) while we were dialing.
+      if (this.streams.get(id) !== stream || slot.ws !== tunnel) {
+        if (origin) origin.discard();
+
+        if (this.streams.get(id) === stream) {
+          this.closeStream(id, true);
+        }
+
+        return;
       }
 
-      return;
-    }
+      if (!origin) {
+        this.closeStream(id, true);
+        return;
+      }
 
-    if (!origin) {
-      this.closeStream(id, true);
-      return;
-    }
+      this.observeDial(Date.now() - stream.opened);
 
-    this.observeDial(Date.now() - stream.opened);
+      stream.ws = origin;
+      stream.pooledAt = origin.pooled ? Date.now() : 0;
+      stream.gotDown = false;
 
-    stream.ws = origin;
-    stream.pooledAt = origin.pooled ? Date.now() : 0;
-    stream.gotDown = false;
+      let retrying = false;
 
-    if (origin.kind === "xhttp") {
-      stream.creditOnAck = true;
-      origin.onUploadAck = (n) => {
-        if (this.streams.get(id) === stream) this.noteUploaded(id, stream, n);
+      if (origin.kind === "xhttp") {
+        stream.creditOnAck = true;
+        origin.onUploadAck = (n) => {
+          if (this.streams.get(id) === stream) this.noteUploaded(id, stream, n);
+        };
+      }
+
+      origin.onMessage = (data) => {
+        if (this.streams.get(id) !== stream || slot.ws !== tunnel) return;
+
+        this.stats.originMessagesIn++;
+
+        if (!stream.gotDown) {
+          stream.gotDown = true;
+          if (stream.pooledAt) this.poolOutcome(false);
+
+          // The origin is really talking: the pipelined bytes are consumed and
+          // a retry would duplicate them.
+          stream.pending = [];
+          stream.pendingBytes = 0;
+        }
+
+        let bytes;
+
+        if (data instanceof ArrayBuffer) {
+          bytes = new Uint8Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        } else {
+          this.closeStream(id, true);
+          return;
+        }
+
+        if (bytes.byteLength > MAX_PAYLOAD) {
+          this.closeStream(id, true);
+          return;
+        }
+
+        this.pushDown(id, stream, bytes);
       };
-    }
 
-    origin.onMessage = (data) => {
-      if (this.streams.get(id) !== stream || slot.ws !== tunnel) return;
+      origin.onClose = () => {
+        if (this.streams.get(id) !== stream || retrying) return;
 
-      this.stats.originMessagesIn++;
-
-      if (!stream.gotDown) {
-        stream.gotDown = true;
-        if (stream.pooledAt) this.poolOutcome(false);
-      }
-
-      let bytes;
-
-      if (data instanceof ArrayBuffer) {
-        bytes = new Uint8Array(data);
-      } else if (ArrayBuffer.isView(data)) {
-        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      } else {
-        this.closeStream(id, true);
-        return;
-      }
-
-      if (bytes.byteLength > MAX_PAYLOAD) {
-        this.closeStream(id, true);
-        return;
-      }
-
-      this.pushDown(id, stream, bytes);
-    };
-
-    origin.onClose = () => {
-      if (this.streams.get(id) === stream) {
-        // The origin closed a pooled socket right after we used it, before it
-        // sent anything: the pool handed out a dead socket.
-        if (stream.pooledAt && !stream.gotDown && Date.now() - stream.pooledAt < 1500) {
+        // A pooled socket the origin killed before it sent anything: the pool
+        // handed out a corpse. Re-dial instead of failing the user's request.
+        if (stream.pooledAt && !stream.gotDown && Date.now() - stream.pooledAt < 1500 && attempt < 2) {
           stream.pooledAt = 0;
           this.poolOutcome(true);
+          retrying = true;
+          this.stats.poolRetries++;
+
+          // `pending` was not consumed, so the request bytes are still here and
+          // are re-flushed by the next bind. Data arriving meanwhile re-queues.
+          stream.ws = null;
+          this.state.waitUntil(this.bindOrigin(id, stream));
+          return;
         }
 
         this.closeStream(id, true);
+      };
+
+      origin.start();
+
+      // Tell Go this stream has real backpressure: it will then hand out credit
+      // only once the user really has the data. Must come before READY.
+      if (origin.supportsBackpressure) {
+        stream.bp = true;
+        this.stats.bpStreams++;
+
+        if (!this.sendOn(slot, FLAGS, id, new Uint8Array([FLAG_BACKPRESSURE]))) return;
       }
-    };
 
-    origin.start();
+      // Tells Go the origin is connected (Go may already have sent the first
+      // bytes, which were buffered in `pending`).
+      if (!this.sendOn(slot, READY, id)) return;
 
-    // Tell Go this stream has real backpressure: it will then hand out credit
-    // only once the user really has the data. Must come before READY.
-    if (origin.supportsBackpressure) {
-      stream.bp = true;
-      this.stats.bpStreams++;
+      let flushed = 0;
 
-      if (!this.sendOn(slot, FLAGS, id, new Uint8Array([FLAG_BACKPRESSURE]))) return;
+      for (const bytes of stream.pending) {
+        if (!this.writeOrigin(id, stream, bytes)) break;
+        flushed += bytes.byteLength;
+      }
+
+      if (stream.gotDown) {
+        stream.pending = [];
+        stream.pendingBytes = 0;
+      }
+
+      if (flushed > 0 && !stream.creditOnAck) this.noteUploaded(id, stream, flushed);
+
+      return;
     }
-
-    // Tells Go the origin is connected (Go may already have sent the first
-    // bytes, which were buffered in `pending`).
-    if (!this.sendOn(slot, READY, id)) return;
-
-    let flushed = 0;
-
-    for (const bytes of stream.pending) {
-      if (!this.writeOrigin(id, stream, bytes)) break;
-      flushed += bytes.byteLength;
-    }
-
-    stream.pending = [];
-    stream.pendingBytes = 0;
-
-    if (flushed > 0 && !stream.creditOnAck) this.noteUploaded(id, stream, flushed);
   }
 
   // ---- upload credit (user -> origin) ----
@@ -2719,15 +2729,15 @@ export class TunnelDO {
     stream.upOwed += bytes;
     this.grantUp(id, stream, false);
 
-    // Tail flush: a final fragment below UP_GRANT_MIN would otherwise wait
-    // for more upload data that may never arrive, leaving Go's upload
-    // window permanently short by that amount for this stream.
-    if (stream.upOwed > 0 && !stream.upFlushTimer) {
+    // Tail flush: a final fragment below UP_GRANT_MIN would otherwise wait for
+    // more upload data that may never arrive, leaving Go's upload window
+    // permanently short by that amount for this stream.
+    if (stream.upOwed > 0 && stream.upOwed < UP_GRANT_MIN && !stream.upFlushTimer) {
       stream.upFlushTimer = setTimeout(() => {
         stream.upFlushTimer = null;
 
         if (this.streams.get(id) === stream) this.grantUp(id, stream, true);
-      }, 25);
+      }, UP_TAIL_MS);
     }
   }
 
