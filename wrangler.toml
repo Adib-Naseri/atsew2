@@ -13,3 +13,21 @@ new_sqlite_classes = ["TunnelDO"]
 
 [triggers]
 crons = ["*/1 * * * *"]
+
+[vars]
+# Put the DO next to the relay: every round trip of every new connection
+# crosses relay -> DO. Uncomment with a NEW DO_NAME, then check rttMinMs on the
+# relay's /health (target under 40 ms; it was 91 in MXP).
+# DO_LOCATION_HINT = "me"
+# DO_NAME = "main2"
+
+TUNNELS = "8"
+ORIGIN_MODE = "fetch"
+
+# 512 KB posts. The origin's scMaxEachPostBytes default is 1 MB, so this stays
+# clear of 413 while making each POST worth the request overhead.
+XHTTP_MAX_POST_BYTES = "524288"
+XHTTP_POST_CONCURRENCY = "10"
+XHTTP_COALESCE_MS = "4"
+XHTTP_POOL = "3"
+ORIGIN_POOL = "4"
