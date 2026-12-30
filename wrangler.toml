@@ -15,19 +15,30 @@ new_sqlite_classes = ["TunnelDO"]
 crons = ["*/1 * * * *"]
 
 [vars]
-# Put the DO next to the relay: every round trip of every new connection
-# crosses relay -> DO. Uncomment with a NEW DO_NAME, then check rttMinMs on the
-# relay's /health (target under 40 ms; it was 91 in MXP).
+# DO location A/B (do this once, measure, keep the winner):
+# The object currently runs in MXP with ~80 ms relay<->DO RTT, paid on every
+# stream open and credit cycle. Uncomment BOTH lines (a hint only applies
+# when a NEW object is created, hence the new DO_NAME), redeploy, then
+# compare on both /health pages: relay rttP50Ms, worker dialTime, and
+# xhttpPostBytesPerPost. Try "me" first, then "eeur". To roll back, remove
+# both lines and redeploy (the old object is still there).
 # DO_LOCATION_HINT = "me"
-# DO_NAME = "main2"
+# DO_NAME = "main-me1"
 
 TUNNELS = "8"
 ORIGIN_MODE = "fetch"
 
-# 512 KB posts. The origin's scMaxEachPostBytes default is 1 MB, so this stays
-# clear of 413 while making each POST worth the request overhead.
-XHTTP_MAX_POST_BYTES = "524288"
-XHTTP_POST_CONCURRENCY = "10"
-XHTTP_COALESCE_MS = "4"
-XHTTP_POOL = "3"
-ORIGIN_POOL = "4"
+# r12 upload policy: size-or-age POST launch (128 KB or 12 ms in bulk,
+# immediate for a lone small request), 4 concurrent posts per stream,
+# 256 KB max per post. r11 (512 KB / 10 / 4 ms timer) produced ~1.4 KB
+# posts and origin reorder stalls.
+XHTTP_MAX_POST_BYTES = "262144"
+XHTTP_POST_CONCURRENCY = "4"
+XHTTP_COALESCE_MS = "12"
+XHTTP_PADDING_MIN = "100"
+XHTTP_PADDING_MAX = "300"
+
+# Warm origin pool: 2+2 with a fixed 20 s TTL. r11's 4+3 with a collapsing
+# 1.2 s TTL dialed the origin ~2.9x/sec and likely caused its HTTP 503s.
+XHTTP_POOL = "2"
+ORIGIN_POOL = "2"
